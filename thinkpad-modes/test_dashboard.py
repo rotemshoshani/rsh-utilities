@@ -23,11 +23,12 @@ m = load('modes')
 w = load('web')
 meniv = d.SUBJECTS['meniv']
 spend = d.SUBJECTS['spend']
+yt = d.SUBJECTS['yt']
 LAPTOP = {'load': 0, 'cores': 4, 'temperature': None, 'ac': True, 'batteries': []}
 
 
 def snapshot(units=None, monitored=(), **subjects):
-    base = {'meniv': {'archive': None, 'worker': None, 'report': None}, 'spend': None}
+    base = {'meniv': {'archive': None, 'worker': None, 'report': None}, 'spend': None, 'yt': None}
     return {'server': True, 'armed': True, 'units': units or {}, 'monitored': list(monitored),
             'laptop': LAPTOP, 'subjects': {**base, **subjects}}
 
@@ -155,6 +156,33 @@ class DashboardTests(unittest.TestCase):
         with patch.object(spend, 'STATUS', self.root / 'missing.json'):
             self.assertIsNone(spend.collect())
         self.assertIn('No readable sync status', text(snapshot()))
+
+    def test_yt_channels_receipts_and_health(self):
+        root = self.root / 'gb'
+        (root / '.local/publish/rio').mkdir(parents=True)
+        (root / 'publish-channels.json').write_text(json.dumps({'channels': {'rio': {}, 'Bad Name': {}}}))
+        receipt = root / '.local/publish/rio/abc.json'
+        receipt.write_text('PRIVATE-SENTINEL')
+        with patch.object(yt, 'ROOT', root), patch.object(yt, 'RECEIPTS', root / '.local/publish'):
+            self.assertEqual(yt.channels(), ['rio'])
+            with patch.object(yt, 'CHANNELS', ['rio']):
+                data = yt.collect()
+                self.assertEqual(data['rio']['uploads'], 1)
+                self.assertNotIn('PRIVATE', repr(data))
+                recent = (datetime.datetime.now() - datetime.timedelta(hours=1)).strftime('Sat %Y-%m-%d %H:%M:%S IST')
+                units = {'yt-publish-rio.timer': {'ActiveState': 'active', 'NextElapseUSecRealtime': 'tomorrow'},
+                         'yt-publish@rio.service': {'ActiveState': 'inactive', 'Result': 'success'}}
+                section = lambda: text(snapshot(units, yt=data)).split('YOUTUBE PUBLISHING')[1]
+                self.assertIn('WAITING', section())
+                self.assertIn('never ran', section())
+                units['yt-publish@rio.service']['ExecMainExitTimestamp'] = recent
+                self.assertIn('HEALTHY', section())
+                units['yt-publish@rio.service'].update(Result='exit-code', ExecMainStatus='1')
+                self.assertIn('FAILED', section())
+                self.assertIn('exit 1', section())
+                old = (datetime.datetime.now() - datetime.timedelta(hours=40)).strftime('Sat %Y-%m-%d %H:%M:%S IST')
+                units['yt-publish@rio.service'].update(Result='success', ExecMainExitTimestamp=old)
+                self.assertIn('CHECK', section())
 
     def test_broken_subject_isolated(self):
         broken = SimpleNamespace(TITLE='BROKEN', UNITS=[], collect=lambda: 1 / 0,

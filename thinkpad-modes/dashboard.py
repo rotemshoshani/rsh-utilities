@@ -15,7 +15,7 @@ import sys
 HOME = Path.home()
 STATE = HOME / '.local/state/thinkpad-modes'
 PROPERTIES = ['Id', 'ActiveState', 'SubState', 'Result', 'NRestarts',
-              'NextElapseUSecRealtime', 'ExecMainStatus']
+              'NextElapseUSecRealtime', 'ExecMainStatus', 'ExecMainExitTimestamp']
 # Each subjects/*.py file is one dashboard section with its own health logic.
 # See README "Adding a service".
 SUBJECT_DIR = Path(__file__).resolve().with_name('subjects')
