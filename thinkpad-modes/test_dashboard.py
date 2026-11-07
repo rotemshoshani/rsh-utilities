@@ -183,6 +183,25 @@ class DashboardTests(unittest.TestCase):
                 old = (datetime.datetime.now() - datetime.timedelta(hours=40)).strftime('Sat %Y-%m-%d %H:%M:%S IST')
                 units['yt-publish@rio.service'].update(Result='success', ExecMainExitTimestamp=old)
                 self.assertIn('CHECK', section())
+                status = root / '.local/publish/rio-status.json'
+                fresh = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                status.write_text(json.dumps({'finished_at': fresh, 'status': 'published', 'reason': None,
+                                              'uploaded': 1, 'ready_left': 4, 'title': 'PRIVATE-SENTINEL'}))
+                data = yt.collect()
+                self.assertNotIn('PRIVATE', repr(data))
+                self.assertIn('HEALTHY', section())
+                self.assertIn('ready left 4', section())
+                status.write_text(json.dumps({'finished_at': fresh, 'status': 'empty', 'reason': None, 'uploaded': 0, 'ready_left': 0}))
+                data = yt.collect()
+                self.assertIn('QUEUE EMPTY', section())
+                status.write_text(json.dumps({'finished_at': fresh, 'status': 'error', 'reason': 'PUBLISH_YOUTUBE_AUTH_REQUIRED',
+                                              'uploaded': 0, 'ready_left': None}))
+                data = yt.collect()
+                self.assertIn('FAILED', section())
+                self.assertIn('Reason: PUBLISH_YOUTUBE_AUTH_REQUIRED', section())
+                status.write_text(json.dumps({'finished_at': fresh, 'status': 'failed', 'reason': 'private text here'}))
+                data = yt.collect()
+                self.assertNotIn('private text', section())
 
     def test_broken_subject_isolated(self):
         broken = SimpleNamespace(TITLE='BROKEN', UNITS=[], collect=lambda: 1 / 0,
