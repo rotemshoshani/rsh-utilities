@@ -180,6 +180,9 @@ class DashboardTests(unittest.TestCase):
         lines = d.render(data, controls=False)
         other = '\n'.join(t for t, _ in lines).split('OTHER UNITS')[1]
         self.assertNotIn('thinkpad-bug-worker.timer', other)
+        self.assertIn('Web page: unknown', lines[2][0])
+        data['monitored'].append('thinkpad-web-status.service')
+        self.assertNotIn('thinkpad-web-status', text(data).split('OTHER UNITS')[1])
         failed = [tone for text, tone in lines if 'new-thing.service' in text]
         self.assertEqual(failed, [3])
         self.assertTrue(any('new-thing.timer' in t and '06:30' in t for t, _ in lines))

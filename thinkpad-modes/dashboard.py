@@ -40,7 +40,8 @@ def load_subjects():
 
 
 SUBJECTS = load_subjects()
-UNITS = [unit for module in SUBJECTS.values() if module for unit in module.UNITS]
+WEB_UNIT = 'thinkpad-web-status.service'  # This dashboard's own web page; shown in the header.
+UNITS = [WEB_UNIT, *(unit for module in SUBJECTS.values() if module for unit in module.UNITS)]
 
 
 def properties(text, wanted=UNITS):
@@ -164,9 +165,11 @@ def render(data, controls=True):
         lines.append((text, tone))
     add('THINKPAD  /  SERVER HEALTH', 4)
     add(datetime.datetime.now().strftime('%a %d %b %Y  %H:%M:%S %Z') + ('   |   refresh 5s' if controls else ''))
-    add('Mode: ' + ('SERVER' if data['server'] else 'LAPTOP') + '    Schedules: ' + ('ARMED' if data['armed'] else 'HELD'))
-    add()
     u = data['units']
+    web = u.get(WEB_UNIT, {}).get('ActiveState', 'unknown')
+    add('Mode: ' + ('SERVER' if data['server'] else 'LAPTOP') + '    Schedules: ' + ('ARMED' if data['armed'] else 'HELD')
+        + f'    Web page: {web}', 0 if web == 'active' else 2)
+    add()
     if not u:
         add('Systemd status unavailable', 3)
     ctx = {'server': data['server'], 'armed': data['armed'], 'units': u}
