@@ -37,17 +37,33 @@ requests never choose a command. Requests whose Host is not loopback or a
 
 ## Adding a service
 
-New services need no dashboard or web changes, as long as one of these holds:
+Each monitored subject is one file in `subjects/` (for example `meniv.py`,
+`spend.py`). The dashboard and web page load every file there, so
+**adding a service to the ThinkPad means adding or extending a subject file**:
 
-- Name the unit `thinkpad-*` (for example `thinkpad-foo.service` and
-  `thinkpad-foo.timer`). It is listed automatically under ALL MONITORED UNITS.
-- Otherwise, add each unit name on its own line in
-  `~/.config/thinkpad-modes/monitored-units` (`#` comments allowed).
+```python
+TITLE = 'SECTION NAME'      # section heading
+ORDER = 30                  # position; Meniv is 10, spend tracker 20
+UNITS = ['foo.timer', 'foo.service']   # systemd user units this subject owns
 
-That section shows active/sub state, any failed result, restart counts, and
-the next trigger for timers. Edit `dashboard.py` only when a service needs a
-health signal beyond systemd state, such as the collector's heartbeat. Read
-only metadata there: no logs, report bodies or provider calls.
+def collect():               # read bounded, non-secret health metadata
+    ...                      # return any value; None if unavailable
+
+def render(data, ctx, add):  # ctx: server, armed, units (systemd properties)
+    add('  Foo  HEALTHY ...', 1)   # tones: 0 plain, 1 good, 2 warn, 3 bad
+```
+
+Good health means real liveness, not just "the unit exists": a heartbeat age,
+the last run's result and time, staleness against the schedule, failure counts.
+Read only metadata the service records for itself (status files, counters,
+timestamps). Never read logs, report bodies, credential files or provider APIs,
+and allowlist every field you display. Add tests in `test_dashboard.py`. A
+subject that raises shows as unavailable without breaking other sections.
+
+Units that no subject claims still appear under OTHER UNITS: every
+`thinkpad-*` unit, plus names listed one per line in
+`~/.config/thinkpad-modes/monitored-units`. That is a safety net, not
+the intended end state.
 
 ## Mode controls
 

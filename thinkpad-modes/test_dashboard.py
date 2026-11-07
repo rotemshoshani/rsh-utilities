@@ -1,10 +1,12 @@
 import importlib.util
 from contextlib import closing
+import datetime
 import json
 from pathlib import Path
 import sqlite3
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -19,6 +21,19 @@ def load(name):
 d = load('dashboard')
 m = load('modes')
 w = load('web')
+meniv = d.SUBJECTS['meniv']
+spend = d.SUBJECTS['spend']
+LAPTOP = {'load': 0, 'cores': 4, 'temperature': None, 'ac': True, 'batteries': []}
+
+
+def snapshot(units=None, monitored=(), **subjects):
+    base = {'meniv': {'archive': None, 'worker': None, 'report': None}, 'spend': None}
+    return {'server': True, 'armed': True, 'units': units or {}, 'monitored': list(monitored),
+            'laptop': LAPTOP, 'subjects': {**base, **subjects}}
+
+
+def text(data):
+    return '\n'.join(t for t, _ in d.render(data))
 
 
 class DashboardTests(unittest.TestCase):
@@ -70,11 +85,32 @@ class DashboardTests(unittest.TestCase):
             db.execute('CREATE TABLE health (deployment TEXT,lastPageAt REAL,running INTEGER,reconnects INTEGER)')
             db.execute('INSERT INTO health VALUES (?,?,?,?)', ('tremendous-avocet-15', time.time() * 1000, 1, 2))
             db.commit()
-        with patch.object(d, 'HOME', self.root):
-            health = d.archive_health()
+        with patch.object(meniv, 'HOME', self.root):
+            health = meniv.archive_health()
         self.assertTrue(health['running'])
         self.assertLess(health['age'], 5)
         self.assertEqual(health['reconnects'], 2)
+
+    @unittest.skipUnless(hasattr(m, 'ReportError'), 'needs the ThinkPad mail error-code fix (c00e268)')
+    def test_report_failure_records_only_allowlisted_code(self):
+        for name in ('server-enabled', 'schedules-armed'):
+            (self.root / name).touch()
+        error = m.ReportError('PRIVATE-SENTINEL\nGMAIL_CREDENTIAL_JSON_INVALID\n')
+        with patch.object(m, 'STATE', self.root), patch.object(m, 'execute_job', side_effect=error):
+            with self.assertRaisesRegex(RuntimeError, '^GMAIL_CREDENTIAL_JSON_INVALID$'):
+                m.job('report')
+        text = (self.root / 'report-latest.json').read_text()
+        self.assertNotIn('PRIVATE', text)
+        self.assertEqual(json.loads(text)['error_code'], 'GMAIL_CREDENTIAL_JSON_INVALID')
+        with patch.object(meniv, 'STATE', self.root):
+            self.assertEqual(meniv.record('report')['error_code'], 'GMAIL_CREDENTIAL_JSON_INVALID')
+
+    @unittest.skipUnless(hasattr(m, 'ReportError'), 'needs the ThinkPad mail error-code fix (c00e268)')
+    def test_unknown_error_is_never_exposed(self):
+        self.assertEqual(str(m.ReportError('PRIVATE-SENTINEL')), 'REPORT_FAILED')
+        (self.root / 'report-latest.json').write_text(json.dumps({'status': 'failed', 'error_code': 'PRIVATE-SENTINEL'}))
+        with patch.object(meniv, 'STATE', self.root):
+            self.assertIsNone(meniv.record('report')['error_code'])
 
     def test_systemd_parser_excludes_other_properties(self):
         text = 'Id=thinkpad-bug-worker.service\nActiveState=failed\nEnvironment=PRIVATE-SENTINEL\n'
@@ -83,13 +119,51 @@ class DashboardTests(unittest.TestCase):
         self.assertNotIn('PRIVATE', json.dumps(parsed))
 
     def test_stale_collector_not_healthy(self):
-        data = {'server': True, 'armed': True, 'units': {'thinkpad-error-collector.service': {'ActiveState': 'active'}},
-                'archive': {'running': True, 'age': 120, 'reconnects': 1}, 'worker': None, 'report': None,
-                'laptop': {'load': 0, 'cores': 4, 'temperature': None, 'ac': True, 'batteries': []}}
-        text = '\n'.join(t for t, _ in d.render(data))
-        self.assertIn('CHECK', text)
-        self.assertNotIn('HEALTHY', text)
-        self.assertIn('no recorded run yet', text)
+        data = snapshot({'thinkpad-error-collector.service': {'ActiveState': 'active'}},
+                        meniv={'archive': {'running': True, 'age': 120, 'reconnects': 1}, 'worker': None, 'report': None})
+        out = text(data).split('SPEND TRACKER')[0]
+        self.assertIn('CHECK', out)
+        self.assertNotIn('HEALTHY', out)
+        self.assertIn('no recorded run yet', out)
+
+    def test_spend_status_allowlisted_and_health(self):
+        path = self.root / 'sync-status.json'
+        recent = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)).isoformat()
+        path.write_text(json.dumps({'cal': {'last_success': {'finished_at': recent, 'received': 5, 'inserted': 1,
+                                                             'updated': 0, 'removed': 0, 'merchant': 'PRIVATE-SENTINEL'},
+                                            'last_run': {'finished_at': recent, 'ok': 1, 'error_type': None},
+                                            'failures_since_success': 0},
+                                    'rows': {'total': 42}, 'months': ['PRIVATE-SENTINEL']}))
+        with patch.object(spend, 'STATUS', path):
+            data = spend.collect()
+        self.assertNotIn('PRIVATE', repr(data))
+        units = {'spend-cal-pull.timer': {'ActiveState': 'active', 'NextElapseUSecRealtime': 'tomorrow'},
+                 'spend-cal-pull.service': {'ActiveState': 'inactive', 'Result': 'success'}}
+        out = text(snapshot(units, spend=data)).split('SPEND TRACKER')[1]
+        self.assertIn('HEALTHY', out)
+        self.assertIn('rows 42', out)
+        data['failures'], data['ok'], data['error'] = 2, False, 'auth'
+        self.assertIn('CHECK', text(snapshot(units, spend=data)).split('SPEND TRACKER')[1])
+        units['spend-cal-pull.service']['Result'] = 'exit-code'
+        self.assertIn('FAILED', text(snapshot(units, spend=data)).split('SPEND TRACKER')[1])
+
+    def test_spend_rejects_unsafe_error_text(self):
+        path = self.root / 'sync-status.json'
+        path.write_text(json.dumps({'cal': {'last_run': {'ok': 0, 'error_type': 'PRIVATE SENTINEL with spaces'}}}))
+        with patch.object(spend, 'STATUS', path):
+            self.assertIsNone(spend.collect()['error'])
+        with patch.object(spend, 'STATUS', self.root / 'missing.json'):
+            self.assertIsNone(spend.collect())
+        self.assertIn('No readable sync status', text(snapshot()))
+
+    def test_broken_subject_isolated(self):
+        broken = SimpleNamespace(TITLE='BROKEN', UNITS=[], collect=lambda: 1 / 0,
+                                 render=lambda *a: 1 / 0)
+        with patch.dict(d.SUBJECTS, {'broken': broken}):
+            out = text(snapshot())
+        self.assertIn('subjects/broken.py failed', out)
+        self.assertIn('MENIV CRM', out)
+        self.assertIn('LAPTOP', out)
 
     def test_extra_units_file_validates_names(self):
         path = self.root / 'monitored-units'
@@ -99,26 +173,23 @@ class DashboardTests(unittest.TestCase):
         with patch.object(d, 'EXTRA_UNITS', self.root / 'missing'):
             self.assertEqual(d.extra_units(), [])
 
-    def test_monitored_units_listed_generically(self):
-        data = {'server': True, 'armed': True, 'archive': None, 'worker': None, 'report': None,
-                'monitored': ['new-thing.service', 'new-thing.timer'],
-                'units': {'new-thing.service': {'ActiveState': 'failed', 'SubState': 'failed', 'Result': 'exit-code'},
-                          'new-thing.timer': {'ActiveState': 'active', 'SubState': 'waiting', 'NextElapseUSecRealtime': 'Sat 2026-11-08 06:30'}},
-                'laptop': {'load': 0, 'cores': 4, 'temperature': None, 'ac': True, 'batteries': []}}
+    def test_unclaimed_units_listed_generically(self):
+        data = snapshot({'new-thing.service': {'ActiveState': 'failed', 'SubState': 'failed', 'Result': 'exit-code'},
+                         'new-thing.timer': {'ActiveState': 'active', 'SubState': 'waiting', 'NextElapseUSecRealtime': 'Sat 2026-11-08 06:30'}},
+                        ['thinkpad-bug-worker.timer', 'new-thing.service', 'new-thing.timer'])
         lines = d.render(data, controls=False)
+        other = '\n'.join(t for t, _ in lines).split('OTHER UNITS')[1]
+        self.assertNotIn('thinkpad-bug-worker.timer', other)
         failed = [tone for text, tone in lines if 'new-thing.service' in text]
         self.assertEqual(failed, [3])
         self.assertTrue(any('new-thing.timer' in t and '06:30' in t for t, _ in lines))
         self.assertFalse(any('Ctrl+b' in t for t, _ in lines))
 
     def test_web_page_escapes_and_has_no_controls(self):
-        data = {'server': True, 'armed': True, 'archive': None, 'worker': None, 'report': None,
-                'monitored': ['x<script>.service'], 'units': {},
-                'laptop': {'load': 0, 'cores': 4, 'temperature': None, 'ac': True, 'batteries': []}}
-        text = w.page(data).decode()
-        self.assertNotIn('<script>', text)
-        self.assertNotIn('<form', text)
-        self.assertIn('&lt;script&gt;', text)
+        page = w.page(snapshot(monitored=['x<script>.service'])).decode()
+        self.assertNotIn('<script>', page)
+        self.assertNotIn('<form', page)
+        self.assertIn('&lt;script&gt;', page)
 
     def test_web_host_check(self):
         self.assertTrue(w.allowed_host('thinkpad.tail909cbd.ts.net', 8787))

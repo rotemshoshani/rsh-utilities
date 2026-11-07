@@ -1,31 +1,46 @@
 #!/usr/bin/env python3
 """Live local operational metadata. No provider calls, logs or report content."""
 import argparse
-from contextlib import closing
 import curses
 import datetime
-import json
+import importlib.util
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
-import sqlite3
 import subprocess
 import sys
-import time
 
 HOME = Path.home()
 STATE = HOME / '.local/state/thinkpad-modes'
-UNITS = ['thinkpad-server.target', 'thinkpad-error-collector.service',
-         'thinkpad-bug-worker.service', 'thinkpad-morning-report.service',
-         'thinkpad-bug-worker.timer', 'thinkpad-morning-report.timer']
 PROPERTIES = ['Id', 'ActiveState', 'SubState', 'Result', 'NRestarts',
               'NextElapseUSecRealtime', 'ExecMainStatus']
-# Every thinkpad-* user unit is listed automatically. Units without that prefix
-# are listed when named, one per line, in this file. See README "Adding a service".
+# Each subjects/*.py file is one dashboard section with its own health logic.
+# See README "Adding a service".
+SUBJECT_DIR = Path(__file__).resolve().with_name('subjects')
+# Units no subject claims still appear under OTHER UNITS: every thinkpad-* unit,
+# plus names listed one per line in this file.
 EXTRA_UNITS = HOME / '.config/thinkpad-modes/monitored-units'
 UNIT_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9@._:-]*\.(service|timer|target|socket|path)')
+
+
+def load_subjects():
+    subjects = {}
+    for path in sorted(SUBJECT_DIR.glob('[!_]*.py')):
+        try:
+            spec = importlib.util.spec_from_file_location(f'subject_{path.stem}', path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            module.TITLE, module.UNITS, module.collect, module.render
+        except Exception:
+            module = None  # A broken subject must not take the whole dashboard down.
+        subjects[path.stem] = module
+    return dict(sorted(subjects.items(), key=lambda item: (getattr(item[1], 'ORDER', 99), item[0])))
+
+
+SUBJECTS = load_subjects()
+UNITS = [unit for module in SUBJECTS.values() if module for unit in module.UNITS]
 
 
 def properties(text, wanted=UNITS):
@@ -70,32 +85,6 @@ def units(names=None):
         return properties(result.stdout, names) if result.returncode == 0 else {}
     except (OSError, subprocess.TimeoutExpired):
         return {}
-
-
-def archive_health():
-    path = HOME / '.local/state/meniv-bug-worker/error-archive/errors.sqlite'
-    try:
-        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=.2)) as db:
-            # Only collector health counters: never read the events table.
-            row = db.execute('SELECT lastPageAt, running, reconnects FROM health '
-                             'WHERE deployment=?', ('tremendous-avocet-15',)).fetchone()
-        if row:
-            return {'age': max(0, time.time() - (row[0] or 0) / 1000),
-                    'running': bool(row[1]), 'reconnects': int(row[2])}
-    except (sqlite3.Error, OSError, ValueError):
-        pass
-    return None
-
-
-def record(name):
-    try:
-        data = json.loads((STATE / f'{name}-latest.json').read_text())
-        allowed = ('pr-open', 'pr-recovered', 'needs-clarification', 'failed-retryable', 'other')
-        return {'status': data.get('status') if data.get('status') in ('running', 'success', 'issues', 'failed') else 'unknown',
-                'started': float(data.get('started', 0)), 'finished': float(data.get('finished', 0)),
-                'counts': {k: int(data.get('counts', {}).get(k, 0)) for k in allowed}}
-    except (OSError, ValueError, TypeError, AttributeError):
-        return None
 
 
 def laptop():
@@ -145,14 +134,15 @@ def laptop():
 
 def collect():
     names = monitored()
+    subjects = {}
+    for key, module in SUBJECTS.items():
+        try:
+            subjects[key] = module.collect()
+        except Exception:
+            pass  # Rendered as unavailable rather than failing every section.
     return {'server': (STATE / 'server-enabled').exists(),
             'armed': (STATE / 'schedules-armed').exists(),
-            'monitored': names, 'units': units(names), 'archive': archive_health(), 'laptop': laptop(),
-            'worker': record('worker'), 'report': record('report')}
-
-
-def time_label(stamp):
-    return datetime.datetime.fromtimestamp(stamp).strftime('%d %b %H:%M') if stamp else '--'
+            'monitored': names, 'units': units(names), 'laptop': laptop(), 'subjects': subjects}
 
 
 def unit_line(name, item):
@@ -176,46 +166,19 @@ def render(data, controls=True):
     add(datetime.datetime.now().strftime('%a %d %b %Y  %H:%M:%S %Z') + ('   |   refresh 5s' if controls else ''))
     add('Mode: ' + ('SERVER' if data['server'] else 'LAPTOP') + '    Schedules: ' + ('ARMED' if data['armed'] else 'HELD'))
     add()
-    add('SERVICES', 4)
     u = data['units']
-    collector = u.get('thinkpad-error-collector.service', {})
-    health = data['archive']
-    good = collector.get('ActiveState') == 'active' and health and health['running'] and health['age'] < 90
-    label = 'HEALTHY' if good else ('STOPPED' if not data['server'] else 'CHECK')
-    age = f"last heartbeat {health['age']:.0f}s ago, reconnects {health['reconnects']}" if health else 'no archive heartbeat'
-    add(f'  Collector    {label:10} {age}', 1 if good else (2 if data['server'] else 0))
-    for name, label in [('bug-worker', 'Bug worker'), ('morning-report', 'Morning mail')]:
-        item = u.get(f'thinkpad-{name}.service', {})
-        timer = u.get(f'thinkpad-{name}.timer', {})
-        active = item.get('ActiveState', 'unknown')
-        failed = active == 'failed' or item.get('Result', 'success') != 'success'
-        status = 'FAILED' if failed else ('RUNNING' if active in ('active', 'activating') else 'WAITING')
-        if not data['server']:
-            status = 'STOPPED'
-        elif not data['armed'] and status == 'WAITING':
-            status = 'HELD'
-        elif timer.get('ActiveState') != 'active' and status == 'WAITING':
-            status = 'NO TIMER'
-        add(f'  {label:12} {status:10} next {timer.get("NextElapseUSecRealtime") or "--"}', 3 if failed else 0)
     if not u:
-        add('  Systemd status unavailable', 3)
-    add()
-    add('LATEST RUNS  /  SUMMARY ONLY', 4)
-    for key, label in [('worker', 'Bug worker'), ('report', 'Morning mail')]:
-        item = data[key]
-        if not item:
-            add(f'  {label}: no recorded run yet')
-            continue
-        duration = max(0, (item['finished'] or time.time()) - item['started'])
-        status = item['status']
-        unit = u.get('thinkpad-bug-worker.service' if key == 'worker' else 'thinkpad-morning-report.service', {})
-        if status == 'running' and unit.get('ActiveState') not in ('active', 'activating'):
-            status = 'interrupted / check service'
-        add(f'  {label}: {status.upper()}  {time_label(item["started"])}  {duration / 60:.1f} min', 3 if status.startswith(('failed', 'interrupted')) else 0)
-        if key == 'worker':
-            c = item['counts']
-            add(f'    Processed {sum(c.values())}  PRs {c["pr-open"]}  recovered {c["pr-recovered"]}  clarification {c["needs-clarification"]}  failed {c["failed-retryable"]}  other {c["other"]}')
-    add()
+        add('Systemd status unavailable', 3)
+    ctx = {'server': data['server'], 'armed': data['armed'], 'units': u}
+    for key, module in SUBJECTS.items():
+        add(getattr(module, 'TITLE', key.upper()), 4)
+        try:
+            if key not in data['subjects']:
+                raise LookupError
+            module.render(data['subjects'][key], ctx, add)
+        except Exception:
+            add(f'  Status unavailable: subjects/{key}.py failed', 3)
+        add()
     add('LAPTOP', 4)
     hw = data['laptop']
     add(f'  Load {hw["load"]:.2f} / {hw["cores"]} CPUs    Uptime {hw.get("uptime", 0) / 3600:.1f}h', 2 if hw['load'] > hw['cores'] else 0)
@@ -228,10 +191,12 @@ def render(data, controls=True):
     add('  Power: ' + ('AC connected' if hw['ac'] else 'BATTERY' if hw['ac'] is False else 'unknown'), 2 if hw['ac'] is False else 0)
     for name, capacity, status in hw['batteries']:
         add(f'  {name}: {capacity}%  {status}', 2 if capacity < 20 else 0)
-    add()
-    add('ALL MONITORED UNITS', 4)
-    for name in data.get('monitored', []):
-        add(*unit_line(name, u.get(name, {'ActiveState': 'not-found'})))
+    other = [name for name in data['monitored'] if name not in UNITS]
+    if other:
+        add()
+        add('OTHER UNITS  /  no subject section yet', 4)
+        for name in other:
+            add(*unit_line(name, u.get(name, {'ActiveState': 'not-found'})))
     if controls:
         add()
         add('q close view  |  r refresh  |  arrows scroll  |  tmux: Ctrl+b, d detach')
