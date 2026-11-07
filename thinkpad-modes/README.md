@@ -20,6 +20,35 @@ failures. Latest results are shown; the last 20 summaries are retained under
 `~/.local/state/thinkpad-modes/`. Earlier runs cannot be reconstructed. A mail
 job's success means its process completed, not that a recipient read the mail.
 
+## Web status (read-only)
+
+`web.py` serves the same dashboard as an auto-refreshing page on
+`127.0.0.1:8787` only, via the `thinkpad-web-status.service` user unit.
+Tailscale publishes it to the tailnet over HTTPS:
+
+```sh
+systemctl --user enable --now thinkpad-web-status.service
+tailscale serve --bg 8787    # https://thinkpad.<tailnet>.ts.net/
+```
+
+It answers GET/HEAD for `/` only. It has no buttons, forms or actions, and
+requests never choose a command. Requests whose Host is not loopback or a
+`*.ts.net` name are refused. Control stays over SSH.
+
+## Adding a service
+
+New services need no dashboard or web changes, as long as one of these holds:
+
+- Name the unit `thinkpad-*` (for example `thinkpad-foo.service` and
+  `thinkpad-foo.timer`). It is listed automatically under ALL MONITORED UNITS.
+- Otherwise, add each unit name on its own line in
+  `~/.config/thinkpad-modes/monitored-units` (`#` comments allowed).
+
+That section shows active/sub state, any failed result, restart counts, and
+the next trigger for timers. Edit `dashboard.py` only when a service needs a
+health signal beyond systemd state, such as the collector's heartbeat. Read
+only metadata there: no logs, report bodies or provider calls.
+
 ## Mode controls
 
 Run these as your normal user in a terminal. Sudo authentication is requested

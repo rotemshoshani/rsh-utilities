@@ -56,6 +56,23 @@ Persistent=false
 AccuracySec=1min
 Unit=thinkpad-{name}.service
 '''
+# Read-only status page, independent of server mode. Loopback only; see README.
+files['thinkpad-web-status.service'] = f'''[Unit]
+Description=ThinkPad read-only status page (127.0.0.1:8787)
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 {source}/web.py
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+UMask=0077
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=default.target
+'''
 for name, content in files.items():
     path = units / name
     if path.exists() and path.read_text() != content:

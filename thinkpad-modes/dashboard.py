@@ -7,6 +7,7 @@ import datetime
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import sqlite3
@@ -21,23 +22,52 @@ UNITS = ['thinkpad-server.target', 'thinkpad-error-collector.service',
          'thinkpad-bug-worker.timer', 'thinkpad-morning-report.timer']
 PROPERTIES = ['Id', 'ActiveState', 'SubState', 'Result', 'NRestarts',
               'NextElapseUSecRealtime', 'ExecMainStatus']
+# Every thinkpad-* user unit is listed automatically. Units without that prefix
+# are listed when named, one per line, in this file. See README "Adding a service".
+EXTRA_UNITS = HOME / '.config/thinkpad-modes/monitored-units'
+UNIT_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9@._:-]*\.(service|timer|target|socket|path)')
 
 
-def properties(text):
+def properties(text, wanted=UNITS):
     result = {}
     for block in text.strip().split('\n\n'):
         item = dict(line.split('=', 1) for line in block.splitlines() if '=' in line)
-        if item.get('Id') in UNITS:
+        if item.get('Id') in wanted:
             result[item['Id']] = {k: v for k, v in item.items() if k in PROPERTIES}
     return result
 
 
-def units():
+def extra_units():
     try:
-        result = subprocess.run(['systemctl', '--user', 'show', *UNITS,
-                                 '--property=' + ','.join(PROPERTIES)],
+        lines = EXTRA_UNITS.read_text().splitlines()
+    except OSError:
+        return []
+    names = [line.split('#', 1)[0].strip() for line in lines]
+    return [name for name in names if UNIT_NAME.fullmatch(name)]
+
+
+def monitored():
+    names = []
+    try:
+        result = subprocess.run(['systemctl', '--user', 'list-unit-files', '--no-legend',
+                                 '--plain', '--', 'thinkpad-*'],
                                 capture_output=True, text=True, timeout=3)
-        return properties(result.stdout) if result.returncode == 0 else {}
+        names = [line.split()[0] for line in result.stdout.splitlines() if line.split()]
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    # Templates (foo@.service) cannot be queried and would fail the whole show call.
+    found = [name for name in [*UNITS, *names, *extra_units()]
+             if UNIT_NAME.fullmatch(name) and '@.' not in name]
+    return list(dict.fromkeys(found))
+
+
+def units(names=None):
+    names = names or UNITS
+    try:
+        result = subprocess.run(['systemctl', '--user', 'show',
+                                 '--property=' + ','.join(PROPERTIES), '--', *names],
+                                capture_output=True, text=True, timeout=3)
+        return properties(result.stdout, names) if result.returncode == 0 else {}
     except (OSError, subprocess.TimeoutExpired):
         return {}
 
@@ -114,9 +144,10 @@ def laptop():
 
 
 def collect():
+    names = monitored()
     return {'server': (STATE / 'server-enabled').exists(),
             'armed': (STATE / 'schedules-armed').exists(),
-            'units': units(), 'archive': archive_health(), 'laptop': laptop(),
+            'monitored': names, 'units': units(names), 'archive': archive_health(), 'laptop': laptop(),
             'worker': record('worker'), 'report': record('report')}
 
 
@@ -124,12 +155,25 @@ def time_label(stamp):
     return datetime.datetime.fromtimestamp(stamp).strftime('%d %b %H:%M') if stamp else '--'
 
 
-def render(data):
+def unit_line(name, item):
+    state = f"{item.get('ActiveState', 'unknown')}/{item.get('SubState', '?')}"
+    text = f'  {name:40} {state:20}'
+    if item.get('Result', 'success') != 'success':
+        text += f" result {item['Result']}"
+    if name.endswith('.timer'):
+        text += f" next {item.get('NextElapseUSecRealtime') or '--'}"
+    elif int(item.get('NRestarts') or 0):
+        text += f" restarts {item['NRestarts']}"
+    failed = item.get('ActiveState') == 'failed' or item.get('Result', 'success') != 'success'
+    return text, 3 if failed else 0
+
+
+def render(data, controls=True):
     lines = []
     def add(text='', tone=0):
         lines.append((text, tone))
     add('THINKPAD  /  SERVER HEALTH', 4)
-    add(datetime.datetime.now().strftime('%a %d %b %Y  %H:%M:%S %Z') + '   |   refresh 5s')
+    add(datetime.datetime.now().strftime('%a %d %b %Y  %H:%M:%S %Z') + ('   |   refresh 5s' if controls else ''))
     add('Mode: ' + ('SERVER' if data['server'] else 'LAPTOP') + '    Schedules: ' + ('ARMED' if data['armed'] else 'HELD'))
     add()
     add('SERVICES', 4)
@@ -185,8 +229,13 @@ def render(data):
     for name, capacity, status in hw['batteries']:
         add(f'  {name}: {capacity}%  {status}', 2 if capacity < 20 else 0)
     add()
-    add('q close view  |  r refresh  |  arrows scroll  |  tmux: Ctrl+b, d detach')
-    add('Closing this view does not stop services. Laptop Mode.sh stops them safely.')
+    add('ALL MONITORED UNITS', 4)
+    for name in data.get('monitored', []):
+        add(*unit_line(name, u.get(name, {'ActiveState': 'not-found'})))
+    if controls:
+        add()
+        add('q close view  |  r refresh  |  arrows scroll  |  tmux: Ctrl+b, d detach')
+        add('Closing this view does not stop services. Laptop Mode.sh stops them safely.')
     return lines
 
 

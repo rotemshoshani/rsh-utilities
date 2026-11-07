@@ -18,6 +18,7 @@ def load(name):
 
 d = load('dashboard')
 m = load('modes')
+w = load('web')
 
 
 class DashboardTests(unittest.TestCase):
@@ -89,6 +90,42 @@ class DashboardTests(unittest.TestCase):
         self.assertIn('CHECK', text)
         self.assertNotIn('HEALTHY', text)
         self.assertIn('no recorded run yet', text)
+
+    def test_extra_units_file_validates_names(self):
+        path = self.root / 'monitored-units'
+        path.write_text('# comment\nspend-cal-pull.timer\nspend-cal-pull.service  # job\n--evil.service\nbad name.service\nnotaunit\n')
+        with patch.object(d, 'EXTRA_UNITS', path):
+            self.assertEqual(d.extra_units(), ['spend-cal-pull.timer', 'spend-cal-pull.service'])
+        with patch.object(d, 'EXTRA_UNITS', self.root / 'missing'):
+            self.assertEqual(d.extra_units(), [])
+
+    def test_monitored_units_listed_generically(self):
+        data = {'server': True, 'armed': True, 'archive': None, 'worker': None, 'report': None,
+                'monitored': ['new-thing.service', 'new-thing.timer'],
+                'units': {'new-thing.service': {'ActiveState': 'failed', 'SubState': 'failed', 'Result': 'exit-code'},
+                          'new-thing.timer': {'ActiveState': 'active', 'SubState': 'waiting', 'NextElapseUSecRealtime': 'Sat 2026-11-08 06:30'}},
+                'laptop': {'load': 0, 'cores': 4, 'temperature': None, 'ac': True, 'batteries': []}}
+        lines = d.render(data, controls=False)
+        failed = [tone for text, tone in lines if 'new-thing.service' in text]
+        self.assertEqual(failed, [3])
+        self.assertTrue(any('new-thing.timer' in t and '06:30' in t for t, _ in lines))
+        self.assertFalse(any('Ctrl+b' in t for t, _ in lines))
+
+    def test_web_page_escapes_and_has_no_controls(self):
+        data = {'server': True, 'armed': True, 'archive': None, 'worker': None, 'report': None,
+                'monitored': ['x<script>.service'], 'units': {},
+                'laptop': {'load': 0, 'cores': 4, 'temperature': None, 'ac': True, 'batteries': []}}
+        text = w.page(data).decode()
+        self.assertNotIn('<script>', text)
+        self.assertNotIn('<form', text)
+        self.assertIn('&lt;script&gt;', text)
+
+    def test_web_host_check(self):
+        self.assertTrue(w.allowed_host('thinkpad.tail909cbd.ts.net', 8787))
+        self.assertTrue(w.allowed_host('127.0.0.1:8787', 8787))
+        self.assertFalse(w.allowed_host('evil.example', 8787))
+        self.assertFalse(w.allowed_host('127.0.0.1:1', 8787))
+        self.assertFalse(w.allowed_host(None, 8787))
 
 
 if __name__ == '__main__':
