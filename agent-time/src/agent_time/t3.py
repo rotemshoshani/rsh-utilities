@@ -24,6 +24,10 @@ QUERY = '''SELECT t.provider_turn_id, t.status, t.started_at, t.completed_at,
  ORDER BY t.started_at,t.provider_turn_id'''
 
 
+# Claude's prompt hook can fire slightly before T3 records the turn start.
+STEER_SLACK = 5
+
+
 def candidates(db, session, start, end, exclude=''):
     # Claude's native turn ref is a message cursor, not the hook's turn ID.
     # Correlate only inside the same native session and actual overlapping interval.
@@ -31,7 +35,30 @@ def candidates(db, session, start, end, exclude=''):
         AND turn NOT LIKE 't3:%' AND start<=?
         AND ((end IS NULL AND start>=?) OR (end IS NOT NULL AND end>?))
         AND NOT EXISTS (SELECT 1 FROM turn_aliases a WHERE a.session=r.session AND a.turn=r.turn)
-        ORDER BY start''', (session, exclude, end if end is not None else start, start, start)).fetchall()
+        ORDER BY start''', (session, exclude, end if end is not None else start, start - STEER_SLACK, start)).fetchall()
+
+
+def steered(found, start, end):
+    """Claude hooks open a new interval for every prompt, including follow-ups
+    sent while a turn is still running; only the last one receives Stop. When a
+    single finished T3 turn contains them all and every earlier interval is
+    open, T3 proves they were one continuous turn."""
+    return (end is not None and len(found) > 1
+            and all(r['end'] is None for r in found[:-1])
+            and all(r['start'] >= start - STEER_SLACK and (r['end'] is None or r['end'] <= end + STEER_SLACK)
+                    for r in found))
+
+
+def claimed_elsewhere(db, session, turns, provider_turn):
+    return any(c and c[0] != provider_turn for c in (
+        db.execute('SELECT provider_turn FROM t3_bindings WHERE session=? AND turn=?', (session, t)).fetchone()
+        for t in turns))
+
+
+def alias(db, session, turns, canonical):
+    for t in turns:
+        db.execute('INSERT OR REPLACE INTO turn_aliases VALUES (?,?,?,?,?)',
+                   (session, t, session, canonical, 'same-t3-native-turn'))
 
 
 def ingest_t3(db, path: Path):
@@ -82,6 +109,17 @@ def ingest_t3(db, path: Path):
                 if binding:
                     turn = binding['turn']
                     existing = db.execute('SELECT * FROM turns WHERE session=? AND turn=?', (session,turn)).fetchone()
+                    if provider == 'claude' and existing is not None and not turn.startswith('t3:'):
+                        # Prompt segments of an already linked turn, before or after it.
+                        group = sorted([existing, *candidates(db, session, start, end, turn)], key=lambda r: r['start'])
+                        others = [r['turn'] for r in group if r['turn'] != turn]
+                        if others and steered(group, start, end) and not claimed_elsewhere(
+                                db, session, others, row['provider_turn_id']):
+                            alias(db, session, others, turn)
+                            last = group[-1] if group[-1]['end'] is not None else existing
+                            db.execute('UPDATE turns SET start=?,end=?,status=? WHERE session=? AND turn=?',
+                                       (group[0]['start'], last['end'], last['status'], session, turn))
+                            existing = db.execute('SELECT * FROM turns WHERE session=? AND turn=?', (session,turn)).fetchone()
                 elif provider == 'codex':
                     if row['strength'] != 'strong' or not isinstance(row['native_turn'], str) or not row['native_turn']:
                         counts['unsupported'] += 1
@@ -90,32 +128,39 @@ def ingest_t3(db, path: Path):
                     existing = db.execute('SELECT * FROM turns WHERE session=? AND turn=?', (session,turn)).fetchone()
                 else:
                     found = candidates(db, session, start, end)
-                    if len(found) > 1:
+                    merge = steered(found, start, end)
+                    if len(found) > 1 and (not merge or claimed_elsewhere(
+                            db, session, [r['turn'] for r in found], row['provider_turn_id'])):
                         counts['ambiguous'] += 1
                         continue
                     existing = found[0] if found else None
                     turn = existing['turn'] if existing else 't3:' + row['provider_turn_id']
+                    if merge:
+                        # Keep the first native key; its end comes from the final Stop,
+                        # or from T3 below when the final segment is unfinished too.
+                        alias(db, session, [r['turn'] for r in found[1:]], turn)
+                        last = found[-1]
+                        if last['end'] is not None:
+                            db.execute('UPDATE turns SET end=?,status=? WHERE session=? AND turn=?',
+                                       (last['end'], last['status'], session, turn))
+                        existing = db.execute('SELECT * FROM turns WHERE session=? AND turn=?', (session,turn)).fetchone()
                 claimed = db.execute('SELECT provider_turn FROM t3_bindings WHERE session=? AND turn=?', (session,turn)).fetchone()
                 if claimed and claimed[0] != row['provider_turn_id']:
                     counts['ambiguous'] += 1
                     continue
                 if turn.startswith('t3:'):
                     late = candidates(db, session, start, end)
-                    late_claim = db.execute('SELECT provider_turn FROM t3_bindings WHERE session=? AND turn=?',
-                                            (session, late[0]['turn'])).fetchone() if len(late) == 1 else None
-                    if len(late) > 1 or (late_claim and late_claim[0] != row['provider_turn_id']):
+                    if ((len(late) > 1 and not steered(late, start, end))
+                            or claimed_elsewhere(db, session, [r['turn'] for r in late], row['provider_turn_id'])):
                         # A provisional T3 row must not add to ambiguous native history.
                         db.execute('INSERT OR REPLACE INTO turn_aliases VALUES (?,?,?,?,?)',
                                    (session,turn,session,turn,'ambiguous-t3-native-match'))
                         counts['ambiguous'] += 1
                         continue
                     db.execute("DELETE FROM turn_aliases WHERE session=? AND turn=? AND reason='ambiguous-t3-native-match'", (session,turn))
-                    if late:
-                        # Preserve the already-published canonical key. The duplicate is
-                        # exported as a zero-duration tombstone if it was already synced.
-                        duplicate = late[0]
-                        db.execute('INSERT OR REPLACE INTO turn_aliases VALUES (?,?,?,?,?)',
-                                   (session,duplicate['turn'],session,turn,'same-t3-native-turn'))
+                    # Preserve the already-published canonical key. Duplicates are
+                    # exported as zero-duration tombstones if they were already synced.
+                    alias(db, session, [r['turn'] for r in late], turn)
                 if existing is None or turn.startswith('t3:'):
                     project = existing['project'] if existing else project_for(row['cwd'])
                     db.execute('''INSERT INTO turns VALUES (?,?,?,?,?,?)

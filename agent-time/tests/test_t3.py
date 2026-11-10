@@ -101,3 +101,55 @@ class T3Tests(unittest.TestCase):
         self.assertEqual(totals(self.rows()),(20,20))
         old=self.db.execute("SELECT end FROM turns WHERE turn='hook:one'").fetchone()
         self.assertIsNone(old[0])
+
+    def test_follow_up_prompt_inside_one_t3_turn_counts_once_from_first_prompt(self):
+        self.t3();self.native(end=None,status='incomplete');self.native(turn='hook:two',start=130,end=139)
+        r=ingest_t3(self.db,self.path);self.assertEqual(r['ambiguous'],0)
+        self.assertEqual([x['turn'] for x in self.rows()],['hook:one']);self.assertEqual(totals(self.rows()),(18,18))
+        self.assertEqual(self.rows()[0]['status'],'completed')
+        self.assertEqual(source_for(self.db,self.rows()[0])['launcher'],'t3')
+        ingest_t3(self.db,self.path);self.assertEqual(totals(self.rows()),(18,18))
+
+    def test_all_steered_segments_unfinished_take_t3_end(self):
+        self.t3();self.native(end=None,status='incomplete');self.native(turn='hook:two',start=130,end=None,status='incomplete')
+        ingest_t3(self.db,self.path)
+        self.assertEqual([x['turn'] for x in self.rows()],['hook:one']);self.assertEqual(totals(self.rows()),(19,19))
+        self.assertEqual(source_for(self.db,self.rows()[0])['timing'],'native-start+t3-end')
+
+    def test_running_t3_fallback_then_steered_hooks_resolve_on_completion(self):
+        self.t3(end=None,status='running');ingest_t3(self.db,self.path);key=self.rows()[0]['turn']
+        self.native(end=None,status='incomplete');self.native(turn='hook:two',start=130,end=139)
+        self.source.execute("UPDATE orchestration_v2_projection_provider_turns SET status='completed',completed_at=140");self.source.commit()
+        r=ingest_t3(self.db,self.path);self.assertEqual(r['ambiguous'],0)
+        self.assertEqual([x['turn'] for x in self.rows()],[key]);self.assertEqual(totals(self.rows()),(20,20))
+
+    def test_previously_quarantined_fallback_recovers_when_t3_finishes(self):
+        self.t3(end=None,status='running');ingest_t3(self.db,self.path)
+        self.native(end=None,status='incomplete');self.native(turn='hook:two',start=130,end=None,status='incomplete')
+        self.native(turn='hook:three',start=125,end=None,status='incomplete')
+        ingest_t3(self.db,self.path)
+        self.source.execute("UPDATE orchestration_v2_projection_provider_turns SET status='completed',completed_at=140");self.source.commit()
+        ingest_t3(self.db,self.path);self.assertEqual(len(self.rows()),1);self.assertEqual(totals(self.rows()),(20,20))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM turn_aliases WHERE reason='ambiguous-t3-native-match'").fetchone()[0],0)
+
+    def test_completed_earlier_segment_is_not_merged(self):
+        self.t3();self.native(end=128);self.native(turn='hook:two',start=130,end=None,status='incomplete')
+        self.assertEqual(ingest_t3(self.db,self.path)['ambiguous'],1)
+
+    def test_prompt_hook_slightly_before_t3_start_is_merged(self):
+        self.t3();self.native(start=118,end=None,status='incomplete');self.native(turn='hook:two',start=130,end=139)
+        ingest_t3(self.db,self.path)
+        self.assertEqual([x['turn'] for x in self.rows()],['hook:one']);self.assertEqual(totals(self.rows()),(21,21))
+
+    def test_linked_while_running_then_follow_up_counts_once(self):
+        self.native(start=119,end=None,status='incomplete');self.t3(end=None,status='running')
+        ingest_t3(self.db,self.path);self.assertEqual(self.db.execute('SELECT turn FROM t3_bindings').fetchone()[0],'hook:one')
+        self.native(turn='hook:two',start=130,end=139)
+        self.source.execute("UPDATE orchestration_v2_projection_provider_turns SET status='completed',completed_at=140");self.source.commit()
+        ingest_t3(self.db,self.path)
+        self.assertEqual([x['turn'] for x in self.rows()],['hook:one']);self.assertEqual(totals(self.rows()),(20,20))
+
+    def test_linked_turn_absorbs_earlier_open_segment(self):
+        self.t3();self.native(start=125,end=139);ingest_t3(self.db,self.path)
+        self.native(turn='hook:zero',start=119,end=None,status='incomplete');ingest_t3(self.db,self.path)
+        self.assertEqual([x['turn'] for x in self.rows()],['hook:one']);self.assertEqual(totals(self.rows()),(20,20))

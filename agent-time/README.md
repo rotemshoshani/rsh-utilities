@@ -125,8 +125,10 @@ an explicit `stop_hook_active` continuation, which updates the same record.
 A new prompt cannot close an unobserved interruption at the later time: the
 old incomplete interval stays excluded. This avoids counting intervening idle
 time, but interrupted/crashed or hook-disabled turns may be undercounted.
-Subagent hooks are excluded. Concurrent prompt steering can leave the earlier
-segment incomplete; this collector does not estimate its missing endpoint.
+Subagent hooks are excluded. A follow-up prompt sent while a turn is running
+opens a new hook interval, and only the last one receives Stop. Outside T3 the
+earlier segment stays incomplete; this collector does not estimate its endpoint.
+Inside T3, the segments are merged as described below.
 Other Stop hooks that block completion can briefly publish a provisional end;
 a subsequent continuation Stop updates it under the same ID.
 
@@ -172,7 +174,12 @@ uses the provider working directory with project/worktree metadata as fallback.
 - Codex matches on its native session and strong turn ID.
 - Claude's T3 turn ref is a weak message cursor. An unambiguous overlapping
   native interval in the same native session is linked and the binding is saved.
-  Multiple candidates produce an ambiguity warning, not another counted turn.
+  A prompt hook may start up to five seconds before T3's recorded start.
+- Follow-up prompts sent while Claude is working open extra hook intervals in
+  one T3 turn. When that T3 turn has finished and every interval except the last
+  is open, they merge into one turn from the first prompt to the final Stop (or
+  T3's completion). The other intervals become aliases. Any other combination
+  of multiple candidates produces an ambiguity warning, not another counted turn.
 - Existing native record IDs and measured durations are retained, with
   `launcher=t3` and the actual provider (`claude` or `codex`). If no native record
   exists, T3's explicit start/end timestamps provide the interval. A native
