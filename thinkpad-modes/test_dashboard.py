@@ -271,6 +271,13 @@ class DashboardTests(unittest.TestCase):
         self.assertNotIn('<form', page)
         self.assertIn('&lt;script&gt;', page)
 
+    def test_web_serves_only_fixed_icons(self):
+        self.assertIn('apple-touch-icon', w.page(snapshot()).decode())
+        self.assertIn("img-src 'self'", w.HEADERS['Content-Security-Policy'])
+        for path, name in w.ICONS.items():
+            self.assertTrue((w.ICON_DIR / name).read_bytes().startswith(b'\x89PNG'), path)
+        self.assertNotIn('/icons/../web.py', w.ICONS)
+
     def test_web_host_check(self):
         self.assertTrue(w.allowed_host('thinkpad.tail909cbd.ts.net', 8787))
         self.assertTrue(w.allowed_host('127.0.0.1:8787', 8787))
