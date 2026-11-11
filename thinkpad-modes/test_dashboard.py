@@ -24,11 +24,12 @@ w = load('web')
 meniv = d.SUBJECTS['meniv']
 spend = d.SUBJECTS['spend']
 yt = d.SUBJECTS['yt']
+galaxy = d.SUBJECTS['galaxy']
 LAPTOP = {'load': 0, 'cores': 4, 'temperature': None, 'ac': True, 'batteries': []}
 
 
 def snapshot(units=None, monitored=(), **subjects):
-    base = {'meniv': {'archive': None, 'worker': None, 'report': None}, 'spend': None, 'yt': None}
+    base = {'meniv': {'archive': None, 'worker': None, 'report': None}, 'spend': None, 'yt': None, 'galaxy': None}
     return {'server': True, 'armed': True, 'units': units or {}, 'monitored': list(monitored),
             'laptop': LAPTOP, 'subjects': {**base, **subjects}}
 
@@ -147,6 +148,35 @@ class DashboardTests(unittest.TestCase):
         self.assertIn('CHECK', text(snapshot(units, spend=data)).split('SPEND TRACKER')[1])
         units['spend-cal-pull.service']['Result'] = 'exit-code'
         self.assertIn('FAILED', text(snapshot(units, spend=data)).split('SPEND TRACKER')[1])
+
+    def test_galaxy_status_allowlisted_and_health(self):
+        path = self.root / 'status.json'
+        recent = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=3)).isoformat()
+        path.write_text(json.dumps({'finished': recent, 'sources_ok': ['garmin', 'git:meniv', 'PRIVATE-SENTINEL'],
+                                    'sources_failed': [], 'hours_total': 2871, 'fields': 8,
+                                    'titles': ['PRIVATE-SENTINEL']}))
+        with patch.object(galaxy, 'STATUS', path):
+            data = galaxy.collect()
+        self.assertNotIn('PRIVATE', repr(data))
+        units = {'progress-galaxy-collect.timer': {'ActiveState': 'active', 'NextElapseUSecRealtime': 'tomorrow'},
+                 'progress-galaxy-collect.service': {'ActiveState': 'inactive', 'Result': 'success'},
+                 'progress-galaxy-web.service': {'ActiveState': 'active'}}
+        out = text(snapshot(units, galaxy=data)).split('PROGRESS GALAXY')[1]
+        self.assertIn('HEALTHY', out)
+        self.assertIn('sources ok 2/2', out)
+        self.assertIn('UP', out)
+        data['failed'] = ['gcal']
+        out = text(snapshot(units, galaxy=data)).split('PROGRESS GALAXY')[1]
+        self.assertIn('CHECK', out)
+        self.assertIn('Incomplete: gcal', out)
+        units['progress-galaxy-collect.service']['Result'] = 'exit-code'
+        units['progress-galaxy-web.service']['ActiveState'] = 'failed'
+        out = text(snapshot(units, galaxy=data)).split('PROGRESS GALAXY')[1]
+        self.assertIn('FAILED', out)
+        self.assertIn('DOWN', out)
+        with patch.object(galaxy, 'STATUS', self.root / 'missing.json'):
+            self.assertIsNone(galaxy.collect())
+        self.assertIn('No readable status yet', text(snapshot(units)))
 
     def test_spend_rejects_unsafe_error_text(self):
         path = self.root / 'sync-status.json'
