@@ -95,8 +95,10 @@ are absent from Pi's bundled model catalog. Pi replaces the extension model list
 on each registration, so both models share one extension file. The GLM
 thinking-level map exposes its OpenRouter-supported `low`, `high`, and `max`
 levels; the attack preset selects `max`. Kimi K3.1 Pro runs with
-`--thinking high`, and its response cap is 65,536 tokens because output costs
-$8.80 per million tokens.
+`--thinking high`, and its response cap is 16,384 tokens. OpenRouter reserves
+the worst-case cost of every in-flight request against the credit balance, and
+at $8.80 per million output tokens a 65,536-token cap failed with
+`402 in_flight_budget_exhausted`.
 
 Selecting Kimi K3.1 Pro runs:
 

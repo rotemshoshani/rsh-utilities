@@ -49,9 +49,11 @@ export default function registerAdvisorOpenRouterModels(pi) {
           cacheWrite: 0,
         },
         contextWindow: 1048576,
-        // Output costs $8.80 per million tokens, so cap each response well
-        // below the 943k provider ceiling to keep OpenRouter preflights small.
-        maxTokens: 65536,
+        // OpenRouter reserves each request's worst-case cost against the
+        // credit balance. At $8.80 per million output tokens, a 65k cap
+        // reserved about $0.58 per turn and failed with 402
+        // in_flight_budget_exhausted, so this matches GLM's 16k cap.
+        maxTokens: 16384,
         compat: {
           supportsDeveloperRole: false,
           thinkingFormat: "openrouter",
