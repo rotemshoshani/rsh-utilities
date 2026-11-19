@@ -85,6 +85,30 @@ prefix_rule(
 )
 
 prefix_rule(
+    pattern = ["convex", "deployment", "token", "create"],
+    decision = "forbidden",
+    justification = "Use keyper issue; a raw deploy-key create prints the key.",
+)
+
+prefix_rule(
+    pattern = ["npx", ["--no-install", "-y", "--yes"], "convex", "deployment", "token", "create"],
+    decision = "forbidden",
+    justification = "Use keyper issue; a raw deploy-key create prints the key.",
+)
+
+prefix_rule(
+    pattern = ["npx", "convex", "deployment", "token", "create"],
+    decision = "forbidden",
+    justification = "Use keyper issue; a raw deploy-key create prints the key.",
+)
+
+prefix_rule(
+    pattern = ["gh", "secret", "set"],
+    decision = "forbidden",
+    justification = "Use keyper put, copy, or issue with a GitHub alias so the value stays out of arguments and output.",
+)
+
+prefix_rule(
     pattern = [["twilio", "lk"]],
     decision = "forbidden",
     justification = "Use keyper twilio or keyper livekit so provider credentials and private routing data cannot enter agent output.",

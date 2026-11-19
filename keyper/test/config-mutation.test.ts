@@ -43,6 +43,31 @@ describe("config mutation", () => {
     ]);
   });
 
+  it("adds a GitHub alias and a Convex deploy-key issuer that targets it", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "keyper-config-test-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "keyper.json");
+    await writeFile(path, JSON.stringify({ version: 1, aliases: { local: { provider: "local", path: "secrets.env" } } }), { mode: 0o600 });
+    await addAlias(path, "github-backup", { provider: "github", repo: "owner/repo", environment: "production-backup" });
+    await addIssuer(path, "deploy-key", {
+      provider: "convex-deploy-key",
+      deployment: "tremendous-avocet-15",
+      deploymentType: "prod",
+      tokenName: "github-backup",
+      targets: [{ alias: "github-backup", name: "BACKUP_CONVEX_DEPLOY_KEY" }]
+    });
+    await expect(addIssuer(path, "orphan", {
+      provider: "convex-deploy-key",
+      deployment: "tremendous-avocet-15",
+      deploymentType: "prod",
+      tokenName: "orphan",
+      targets: [{ alias: "missing", name: "KEY" }]
+    })).rejects.toMatchObject({ code: "CONFIG_INVALID" });
+    const loaded = await loadConfig(path);
+    expect(loaded.config.aliases["github-backup"]).toEqual({ provider: "github", repo: "owner/repo", environment: "production-backup" });
+    expect(loaded.config.issuers?.["deploy-key"]).toMatchObject({ provider: "convex-deploy-key", cwd: directory });
+  });
+
   it("rejects invalid audit checks", async () => {
     const directory = await mkdtemp(join(tmpdir(), "keyper-config-test-"));
     temporaryDirectories.push(directory);

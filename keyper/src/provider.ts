@@ -6,6 +6,7 @@ import { StructuredProvider } from "./providers/structured.js";
 import { SshProvider } from "./providers/ssh.js";
 import { SshStructuredProvider } from "./providers/ssh-structured.js";
 import { WranglerProvider } from "./providers/wrangler.js";
+import { GitHubProvider } from "./providers/github.js";
 
 export function createProvider(config: AliasConfig): KeyProvider {
   switch (config.provider) {
@@ -23,5 +24,7 @@ export function createProvider(config: AliasConfig): KeyProvider {
       return new SshStructuredProvider(config);
     case "wrangler":
       return new WranglerProvider();
+    case "github":
+      return new GitHubProvider(config);
   }
 }

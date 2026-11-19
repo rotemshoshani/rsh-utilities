@@ -267,7 +267,7 @@ describe("keyper doctor file status", () => {
     }));
     const outside = await cli(["doctor", "--json", "--config", config], { configHome });
     expect(JSON.parse(outside.stdout)).toEqual({
-      aliases: { local: "ok" }, files: { local: "not-in-repo" },
+      aliases: { local: "ok" }, errors: {}, files: { local: "not-in-repo" },
       tools: { dumper: "unsafe", fixture: "ok", missing: "missing" }
     });
 

@@ -1,5 +1,6 @@
 import { KeyperError } from "../errors.js";
 import { runSafeProcess } from "../safe-process.js";
+import { classifySshFailure } from "./ssh.js";
 import type { InventoryEntry, KeyProvider, SshStructuredAlias, WriteOptions } from "../types.js";
 
 export const REMOTE_STRUCTURED_SCRIPT = String.raw`
@@ -100,7 +101,10 @@ export class SshStructuredProvider implements KeyProvider {
       overwrite: options?.overwrite ?? false,
       valueType: options?.valueType ?? "string"
     })).toString("base64url");
-    return await runSafeProcess("ssh", [this.config.host, `${REMOTE_BOOTSTRAP} '${metadata}'`], input ? { input } : {});
+    return await runSafeProcess("ssh", [this.config.host, `${REMOTE_BOOTSTRAP} '${metadata}'`], {
+      classifyFailure: classifySshFailure,
+      ...(input ? { input } : {})
+    });
   }
 
   async list(): Promise<InventoryEntry[]> {

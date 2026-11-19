@@ -1,10 +1,11 @@
-import { chmod, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, writeFile } from "node:fs/promises";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { KeyperError } from "../errors.js";
 import { runSafeProcess } from "../safe-process.js";
-import type { InventoryEntry, KeyProvider, VercelAlias, WriteOptions } from "../types.js";
+import type { ErrorCode } from "../errors.js";
+import type { InventoryEntry, KeyProvider, VercelAlias, WriteOptions, WriteResult } from "../types.js";
 
 const READ_HELPER = [
   "const n=process.argv[1];",
@@ -16,7 +17,6 @@ const contextDirectories = new Set<string>();
 let cleanupRegistered = false;
 
 interface VercelContext {
-  directory: string;
   orgId: string;
   projectId: string;
   authArgs: string[];
@@ -39,6 +39,20 @@ function registerContextCleanup(directory: string): void {
       }
     }
   });
+}
+
+function classifyCliFailure(stderr: Buffer, stdout: Buffer): ErrorCode {
+  // Inspect captured errors internally; never forward provider messages.
+  const bytes = Buffer.concat([stderr, stdout]);
+  try {
+    const error = bytes.toString("utf8");
+    if (/specified scope does not exist|scope-not-existent|project not found|could not find project/i.test(error)) return "PROVIDER_SCOPE";
+    if (/\b(?:401|403)\b|unauthori[sz]ed|forbidden|not logged in|invalid token|token is not valid|vercel login/i.test(error)) return "PROVIDER_AUTH";
+    if (/unknown or unexpected option|unknown option|invalid option/i.test(error)) return "PROVIDER_ARGUMENTS";
+    return "PROVIDER_FAILED";
+  } finally {
+    bytes.fill(0);
+  }
 }
 
 function extractEntries(value: unknown): VercelInventoryEntry[] {
@@ -74,60 +88,111 @@ export class VercelProvider implements KeyProvider {
     private readonly processRunner: typeof runSafeProcess = runSafeProcess
   ) {}
 
+  // Vercel commands run from the configuration directory, never from a
+  // temporary link directory. Account selection that depends on the working
+  // directory (CLI wrappers, direnv, mise) then matches what the user sees
+  // when running `vercel` in that project. The project is targeted through
+  // VERCEL_ORG_ID and VERCEL_PROJECT_ID instead of a .vercel link.
+  private workingDirectory(): string {
+    return this.config.cwd ?? process.cwd();
+  }
+
+  private baseEnv(): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = { ...process.env, PWD: this.workingDirectory() };
+    delete env.VERCEL_ORG_ID;
+    delete env.VERCEL_PROJECT_ID;
+    return env;
+  }
+
+  private async lookup(args: string[], authArgs: string[]): Promise<Record<string, unknown>> {
+    const output = await this.processRunner("vercel", [...args, "--format", "json", "--non-interactive", "--no-color", ...authArgs], {
+      cwd: this.workingDirectory(),
+      env: this.baseEnv(),
+      classifyFailure: classifyCliFailure
+    });
+    try {
+      const parsed: unknown = JSON.parse(output.toString("utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("schema");
+      return parsed as Record<string, unknown>;
+    } catch {
+      throw new KeyperError("PROVIDER_SCHEMA");
+    } finally {
+      output.fill(0);
+    }
+  }
+
   private async context(): Promise<VercelContext> {
     if (!this.contextPromise) {
       this.contextPromise = (async () => {
-        const directory = await mkdtemp(join(tmpdir(), "keyper-vercel-"));
-        await chmod(directory, 0o700);
-        try {
-          // Let the CLI manage its own login and OAuth refresh. An explicit
-          // token override stays in a private file, never a command argument.
-          const token = process.env.VERCEL_TOKEN;
-          const authArgs = token ? ["--global-config", directory] : [];
-          if (token) {
-            const bytes = Buffer.from(JSON.stringify({ token }), "utf8");
-            try {
-              await writeFile(join(directory, "auth.json"), bytes, { mode: 0o600, flag: "wx" });
-            } finally {
-              bytes.fill(0);
-            }
-          }
-          const output = await this.processRunner("vercel", [
-            "link",
-            "--yes",
-            "--project",
-            this.config.project,
-            "--cwd",
-            directory,
-            "--non-interactive",
-            "--no-color",
-            ...authArgs,
-            ...(this.config.scope ? ["--scope", this.config.scope] : [])
-          ]);
-          output.fill(0);
-          const metadataBytes = await readFile(join(directory, ".vercel", "project.json"));
+        // Let the CLI manage its own login and OAuth refresh. An explicit
+        // token override stays in a private file, never a command argument.
+        const token = process.env.VERCEL_TOKEN;
+        let authArgs: string[] = [];
+        if (token) {
+          const directory = await mkdtemp(join(tmpdir(), "keyper-vercel-"));
+          await chmod(directory, 0o700);
+          registerContextCleanup(directory);
+          const bytes = Buffer.from(JSON.stringify({ token }), "utf8");
           try {
-            const metadata = JSON.parse(metadataBytes.toString("utf8")) as Record<string, unknown>;
-            if (typeof metadata.orgId !== "string" || typeof metadata.projectId !== "string") {
-              throw new KeyperError("PROVIDER_FAILED");
-            }
-            registerContextCleanup(directory);
-            return { directory, orgId: metadata.orgId, projectId: metadata.projectId, authArgs };
+            await writeFile(join(directory, "auth.json"), bytes, { mode: 0o600, flag: "wx" });
           } finally {
-            metadataBytes.fill(0);
+            bytes.fill(0);
           }
-        } catch {
-          rmSync(directory, { recursive: true, force: true });
-          throw new KeyperError("PROVIDER_FAILED");
+          authArgs = ["--global-config", directory];
         }
+        const login = this.config.cwd ?? "the current directory";
+        const teams = (await this.lookup(["teams", "list"], authArgs)).teams;
+        if (!Array.isArray(teams)) throw new KeyperError("PROVIDER_SCHEMA");
+        const team = teams.find((candidate: unknown) => {
+          const record = candidate as Record<string, unknown> | null;
+          if (!record || typeof record.id !== "string") return false;
+          return this.config.scope
+            ? record.slug === this.config.scope || record.id === this.config.scope
+            : record.current === true;
+        }) as { id: string; slug?: unknown } | undefined;
+        if (!team) {
+          throw new KeyperError("PROVIDER_SCOPE", this.config.scope
+            ? `Scope ${this.config.scope} is not among the teams visible to the Vercel login used from ${login}; check which account that directory selects with \`vercel whoami\`.`
+            : `No current Vercel team for the login used from ${login}; set "scope" on the alias.`);
+        }
+        const scopeArgs = ["--scope", typeof team.slug === "string" ? team.slug : team.id];
+        let projectId: string | undefined;
+        let next: string | undefined;
+        for (let page = 0; page < 20 && !projectId; page += 1) {
+          const result = await this.lookup([
+            "project", "list", "--filter", this.config.project, ...scopeArgs, ...(next ? ["--next", next] : [])
+          ], authArgs);
+          if (!Array.isArray(result.projects)) throw new KeyperError("PROVIDER_SCHEMA");
+          const match = result.projects.find((candidate: unknown) => {
+            const record = candidate as Record<string, unknown> | null;
+            return Boolean(record && typeof record.id === "string" &&
+              (record.name === this.config.project || record.id === this.config.project));
+          }) as { id: string } | undefined;
+          projectId = match?.id;
+          const pagination = result.pagination as Record<string, unknown> | undefined;
+          next = typeof pagination?.next === "number" || typeof pagination?.next === "string" ? String(pagination.next) : undefined;
+          if (!next) break;
+        }
+        if (!projectId) {
+          throw new KeyperError("PROVIDER_SCOPE", `Project ${this.config.project} is not visible in Vercel scope ${scopeArgs[1]}.`);
+        }
+        return { orgId: team.id, projectId, authArgs };
       })();
+      // A failed lookup must not poison later attempts in the same process.
+      this.contextPromise.catch(() => { this.contextPromise = undefined; });
     }
     return await this.contextPromise;
   }
 
-  private async contextArgs(): Promise<string[]> {
+  private async contextOptions(): Promise<{ args: string[]; options: { cwd: string; env: NodeJS.ProcessEnv } }> {
     const context = await this.context();
-    return ["--cwd", context.directory, "--non-interactive", "--no-color", ...context.authArgs];
+    return {
+      args: ["--non-interactive", "--no-color", ...context.authArgs],
+      options: {
+        cwd: this.workingDirectory(),
+        env: { ...this.baseEnv(), VERCEL_ORG_ID: context.orgId, VERCEL_PROJECT_ID: context.projectId }
+      }
+    };
   }
 
   private async apiRequest(
@@ -138,11 +203,13 @@ export class VercelProvider implements KeyProvider {
     const context = await this.context();
     const separator = suffix.includes("?") ? "&" : "?";
     const endpoint = `/${apiVersion}/projects/${encodeURIComponent(context.projectId)}/env${suffix}${separator}teamId=${encodeURIComponent(context.orgId)}`;
+    const { args, options } = await this.contextOptions();
     const output = await this.processRunner("vercel", [
       "api", endpoint, "--method", init.method, "--silent",
       ...(init.body ? ["--input", "-"] : []),
-      ...await this.contextArgs()
+      ...args
     ], {
+      ...options,
       ...(init.body ? { input: init.body } : {}),
       classifyFailure: (stderr, stdout) => {
         // Inspect captured errors internally; never forward provider messages.
@@ -167,15 +234,15 @@ export class VercelProvider implements KeyProvider {
 
   async list(): Promise<InventoryEntry[]> {
     if (this.inventoryCache) return this.inventoryCache.map(({ name, portability }) => ({ name, portability }));
-    const context = await this.contextArgs();
+    const { args, options } = await this.contextOptions();
     const output = await this.processRunner("vercel", [
       "env",
       "list",
       ...this.targetArgs(),
       "--format",
       "json",
-      ...context
-    ]);
+      ...args
+    ], { ...options, classifyFailure: classifyCliFailure });
     try {
       this.inventoryCache = extractEntries(JSON.parse(output.toString("utf8")));
       return this.inventoryCache.map(({ name, portability }) => ({ name, portability }));
@@ -191,23 +258,23 @@ export class VercelProvider implements KeyProvider {
     const entry = this.inventoryCache?.find((candidate) => candidate.name === name);
     if (!entry) throw new KeyperError("SOURCE_MISSING");
     if (entry.portability === "locked") throw new KeyperError("VALUE_LOCKED");
-    const context = await this.contextArgs();
+    const { args, options } = await this.contextOptions();
     return await this.processRunner("vercel", [
       "env",
       "run",
       "-e",
       this.config.environment,
       ...(this.config.gitBranch ? ["--git-branch", this.config.gitBranch] : []),
-      ...context,
+      ...args,
       "--",
       process.execPath,
       "-e",
       READ_HELPER,
       name
-    ]);
+    ], { ...options, classifyFailure: classifyCliFailure });
   }
 
-  async write(name: string, value: Buffer, options: WriteOptions): Promise<{ verifiable: boolean }> {
+  async write(name: string, value: Buffer, options: WriteOptions): Promise<WriteResult> {
     if (options.sensitive && !["preview", "production"].includes(this.config.environment)) {
       throw new KeyperError("CONFIG_INVALID");
     }
@@ -256,15 +323,15 @@ export class VercelProvider implements KeyProvider {
     await this.list();
     const entry = this.inventoryCache?.find((candidate) => candidate.name === name);
     if (!entry) throw new KeyperError("SOURCE_MISSING");
-    const context = await this.contextArgs();
+    const { args, options } = await this.contextOptions();
     const output = await this.processRunner("vercel", [
       "env",
       "remove",
       name,
       ...this.targetArgs(),
       "--yes",
-      ...context
-    ]);
+      ...args
+    ], { ...options, classifyFailure: classifyCliFailure });
     output.fill(0);
     this.inventoryCache = (this.inventoryCache ?? []).filter((entry) => entry.name !== name);
   }

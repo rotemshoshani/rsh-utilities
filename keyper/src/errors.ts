@@ -21,6 +21,11 @@ export type ErrorCode =
   | "PROVIDER_STDIN"
   | "PROVIDER_FAILED"
   | "PROVIDER_SCHEMA"
+  | "PROVIDER_SCOPE"
+  | "PROVIDER_UNREACHABLE"
+  | "SOURCE_WRITE_ONLY"
+  | "WRITE_UNCONFIRMED"
+  | "ISSUER_DEPLOYMENT_MISMATCH"
   | "LOCAL_FILE_UNSAFE"
   | "LOCAL_FILE_INVALID"
   | "STRUCTURED_FILE_INVALID"
@@ -52,7 +57,7 @@ const messages: Record<ErrorCode, string> = {
   VALUE_LOCKED: "The requested value is non-readable and cannot be used as a source.",
   VALUES_DIFFER: "The destination value could not be verified as equal.",
   CONFIRMATION_REQUIRED: "The source-deletion confirmation is missing or does not match the source name.",
-  UNVERIFIED_DELETE_REQUIRES_ACK: "Deleting after an unverifiable Vercel Sensitive write requires explicit acknowledgement.",
+  UNVERIFIED_DELETE_REQUIRES_ACK: "Deleting the source after a write that cannot be read back (Vercel Sensitive or GitHub) requires explicit acknowledgement.",
   PROVIDER_UNAVAILABLE: "A required provider command is unavailable.",
   PROVIDER_ARGUMENTS: "The installed provider CLI rejected the generated command arguments.",
   PROVIDER_AUTH: "The provider rejected authorization for the requested operation.",
@@ -61,6 +66,11 @@ const messages: Record<ErrorCode, string> = {
   PROVIDER_STDIN: "The provider rejected secret input over stdin.",
   PROVIDER_FAILED: "The provider operation failed. Provider output was suppressed.",
   PROVIDER_SCHEMA: "The provider returned an unrecognized or unsafe response schema.",
+  PROVIDER_SCOPE: "The configured provider scope, project, or repository is not visible to the CLI login used for this configuration.",
+  PROVIDER_UNREACHABLE: "The provider host could not be reached (connection refused, timed out, or unresolved). Check the tunnel or network.",
+  SOURCE_WRITE_ONLY: "The alias is write-only (GitHub Actions secrets cannot be read back), so it cannot be a source, a comparison member, or a tool input.",
+  WRITE_UNCONFIRMED: "The provider did not confirm the write by name and update timestamp.",
+  ISSUER_DEPLOYMENT_MISMATCH: "The issued deploy key does not belong to the configured deployment. Nothing was written.",
   LOCAL_FILE_UNSAFE: "The local dotenv target is unsafe to access.",
   LOCAL_FILE_INVALID: "The local dotenv file is malformed or contains duplicate names.",
   STRUCTURED_FILE_INVALID: "The structured configuration file or allowlisted field is invalid.",

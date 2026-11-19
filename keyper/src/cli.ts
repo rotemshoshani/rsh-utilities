@@ -3,7 +3,7 @@ import { addAlias, addIssuer, loadConfig, requireAlias, requireName } from "./co
 import { asSafeError, KeyperError } from "./errors.js";
 import { installGuardrails } from "./guardrails.js";
 import { isGitWarning } from "./git-status.js";
-import { Keyper, type Destination, type FanoutResult, type IssueDestination, type IssuerOutput } from "./core.js";
+import { isWriteOnly, Keyper, type Destination, type FanoutResult, type IssueDestination, type IssuerOutput } from "./core.js";
 import { importLiveKit, importTwilio, listLiveKit, listTwilio, useLiveKit, useTwilio } from "./provider-tools.js";
 import type { AliasConfig, IssuerConfig, KeyperConfig } from "./types.js";
 
@@ -22,8 +22,9 @@ const USAGE = `Usage:
   keyper put NAME --stdin --to ALIAS[:NAME] [--to ALIAS[:NAME] ...] [options]
   keyper enable|disable NAME --to ALIAS[:NAME] [--to ALIAS[:NAME] ...] [options]
   keyper issue ISSUER --to CLIENT_ID=ALIAS:NAME --to CLIENT_SECRET=ALIAS:NAME --to RESOURCE_ID=ALIAS:NAME [--config PATH]
+  keyper issue CONVEX_ISSUER [--to ALIAS[:NAME] ...] [--overwrite] [--config PATH]
   keyper alias-add NAME --provider TYPE [provider options] [--config PATH]
-  keyper issuer-add NAME --provider cloudflare-access-service-token [provider options] [--config PATH]
+  keyper issuer-add NAME --provider cloudflare-access-service-token|convex-deploy-key [provider options] [--config PATH]
   keyper plan COMMAND ...
   keyper doctor [--json] [--config PATH]
   keyper run TOOL [--config PATH] [-- ARGS...]
@@ -51,9 +52,9 @@ const HELP: Record<string, string> = {
   put: "keyper put NAME --stdin --to ALIAS[:NAME] [--to ALIAS[:NAME] ...] [--overwrite] [--sensitive] [--config PATH]",
   enable: "keyper enable NAME --to ALIAS[:NAME] [--to ALIAS[:NAME] ...] [--overwrite] [--config PATH]",
   disable: "keyper disable NAME --to ALIAS[:NAME] [--to ALIAS[:NAME] ...] [--overwrite] [--config PATH]",
-  issue: "keyper issue ISSUER --to CLIENT_ID=ALIAS:NAME --to CLIENT_SECRET=ALIAS:NAME --to RESOURCE_ID=ALIAS:NAME [--config PATH]",
-  "alias-add": "keyper alias-add NAME --provider local|convex|vercel|structured|ssh|ssh-structured|wrangler [provider options] [--config PATH]",
-  "issuer-add": "keyper issuer-add NAME --provider cloudflare-access-service-token --account-id ALIAS:NAME --api-token ALIAS:NAME --token-name NAME [--duration DURATION] [--config PATH]",
+  issue: "keyper issue ISSUER --to CLIENT_ID=ALIAS:NAME --to CLIENT_SECRET=ALIAS:NAME --to RESOURCE_ID=ALIAS:NAME [--config PATH]\nkeyper issue CONVEX_ISSUER [--to ALIAS[:NAME] ...] [--overwrite] [--config PATH]\nA Convex deploy-key issuer uses its configured targets when no --to is given.",
+  "alias-add": "keyper alias-add NAME --provider local|convex|vercel|structured|ssh|ssh-structured|wrangler|github [provider options] [--config PATH]\nkeyper alias-add NAME --provider github --repo OWNER/REPO [--environment ENVIRONMENT] [--config PATH]",
+  "issuer-add": "keyper issuer-add NAME --provider cloudflare-access-service-token --account-id ALIAS:NAME --api-token ALIAS:NAME --token-name NAME [--duration DURATION] [--config PATH]\nkeyper issuer-add NAME --provider convex-deploy-key --deployment DEPLOYMENT_NAME --token-name NAME [--deployment-type prod|dev|preview] [--cwd DIR] [--target ALIAS:NAME ...] [--config PATH]",
   plan: "keyper plan copy|copy-many|sync|move|remove|generate|compose|put|enable|disable|issue ...",
   doctor: "keyper doctor [--json] [--config PATH]",
   run: "keyper run TOOL [--config PATH] [-- ARGS...]\nRuns a tool declared under \"tools\" in the Keyper configuration with its secrets in the child environment.\nArguments after -- pass through verbatim. Output is redacted; the exit code is the tool's.",
@@ -171,7 +172,20 @@ function fields(parsed: ParsedArgs): Record<string, string> {
   return result;
 }
 
-function issueTargets(parsed: ParsedArgs): IssueDestination[] {
+function issueTargets(parsed: ParsedArgs, provider: IssuerConfig["provider"]): IssueDestination[] {
+  if (provider === "convex-deploy-key") {
+    // One output: accept ALIAS[:NAME] or CONVEX_DEPLOY_KEY=ALIAS[:NAME].
+    return optionValues(parsed, "--to").map((value) => {
+      const target = value.startsWith("CONVEX_DEPLOY_KEY=") ? value.slice("CONVEX_DEPLOY_KEY=".length) : value;
+      if (!target || target.includes("=")) usageError();
+      const separator = target.indexOf(":");
+      return {
+        output: "CONVEX_DEPLOY_KEY" as const,
+        alias: separator === -1 ? target : target.slice(0, separator),
+        name: separator === -1 ? "CONVEX_DEPLOY_KEY" : target.slice(separator + 1)
+      };
+    });
+  }
   const outputs = new Set<IssuerOutput>(["CLIENT_ID", "CLIENT_SECRET", "RESOURCE_ID"]);
   return optionValues(parsed, "--to").map((value) => {
     const separator = value.indexOf("=");
@@ -193,7 +207,9 @@ function printPlan(
   destinations: Destination[]
 ): void {
   for (const source of sources) {
-    requireAlias(config, source.alias);
+    if (isWriteOnly(requireAlias(config, source.alias))) {
+      throw new KeyperError("SOURCE_WRITE_ONLY", `Alias ${source.alias} cannot be read.`);
+    }
     requireName(source.name);
   }
   for (const destination of destinations) {
@@ -211,6 +227,7 @@ function printFanout(operation: string, result: FanoutResult): void {
   for (const destination of result.destinations) {
     process.stdout.write(`${operation}\t${destination.alias}\t${destination.name}\t${destination.status}\n`);
   }
+  if (result.revocation) process.stdout.write(`${operation}\tcredential\t${result.revocation}\n`);
   if (!result.ok) {
     process.stderr.write("error FANOUT_PARTIAL: Not every destination was updated; supported writes were rolled back.\n");
     process.exitCode = 5;
@@ -350,7 +367,7 @@ async function run(): Promise<void> {
 
   if (command === "alias-add") {
     if (planning) usageError();
-    assertOptions(parsed, ["--provider", "--path", "--host", "--format", "--field", "--deployment", "--cwd", "--project", "--environment", "--scope", "--git-branch", "--config"]);
+    assertOptions(parsed, ["--provider", "--path", "--host", "--format", "--field", "--deployment", "--cwd", "--project", "--environment", "--scope", "--git-branch", "--repo", "--config"]);
     const name = parsed.positionals[0];
     const provider = option(parsed, "--provider");
     if (!name || parsed.positionals.length !== 1 || !provider) usageError();
@@ -369,14 +386,18 @@ async function run(): Promise<void> {
         project: option(parsed, "--project")!,
         environment: option(parsed, "--environment")!,
         ...(scope ? { scope } : {}),
-        ...(gitBranch ? { gitBranch } : {})
+        ...(gitBranch ? { gitBranch } : {}),
+        ...(cwd ? { cwd } : {})
       };
     } else if (provider === "structured" && path) alias = { provider, path, fields: fields(parsed) };
     else if (provider === "ssh" && path && host && ["dotenv", "systemd"].includes(option(parsed, "--format") ?? "")) {
       alias = { provider, path, host, format: option(parsed, "--format") as "dotenv" | "systemd" };
     } else if (provider === "ssh-structured" && path && host) alias = { provider, path, host, fields: fields(parsed) };
     else if (provider === "wrangler") alias = { provider };
-    else usageError();
+    else if (provider === "github" && option(parsed, "--repo")) {
+      const environment = option(parsed, "--environment");
+      alias = { provider, repo: option(parsed, "--repo")!, ...(environment ? { environment } : {}) };
+    } else usageError();
     await addAlias(option(parsed, "--config"), name, alias);
     process.stdout.write(`alias-add\t${name}\t${provider}\tadded\n`);
     return;
@@ -384,22 +405,41 @@ async function run(): Promise<void> {
 
   if (command === "issuer-add") {
     if (planning) usageError();
-    assertOptions(parsed, ["--provider", "--account-id", "--api-token", "--token-name", "--duration", "--config"]);
     const name = parsed.positionals[0];
     const provider = option(parsed, "--provider");
-    if (!name || parsed.positionals.length !== 1 || provider !== "cloudflare-access-service-token") usageError();
-    const accountId = option(parsed, "--account-id");
-    const apiToken = option(parsed, "--api-token");
-    const tokenName = option(parsed, "--token-name");
-    const duration = option(parsed, "--duration");
-    if (!accountId || !apiToken || !tokenName) usageError();
-    const issuer: IssuerConfig = {
-      provider,
-      accountId: reference(accountId),
-      apiToken: reference(apiToken),
-      tokenName,
-      ...(duration ? { duration } : {})
-    };
+    if (!name || parsed.positionals.length !== 1) usageError();
+    let issuer: IssuerConfig;
+    if (provider === "cloudflare-access-service-token") {
+      assertOptions(parsed, ["--provider", "--account-id", "--api-token", "--token-name", "--duration", "--config"]);
+      const accountId = option(parsed, "--account-id");
+      const apiToken = option(parsed, "--api-token");
+      const tokenName = option(parsed, "--token-name");
+      const duration = option(parsed, "--duration");
+      if (!accountId || !apiToken || !tokenName) usageError();
+      issuer = {
+        provider,
+        accountId: reference(accountId),
+        apiToken: reference(apiToken),
+        tokenName,
+        ...(duration ? { duration } : {})
+      };
+    } else if (provider === "convex-deploy-key") {
+      assertOptions(parsed, ["--provider", "--deployment", "--deployment-type", "--token-name", "--cwd", "--target", "--config"]);
+      const deployment = option(parsed, "--deployment");
+      const tokenName = option(parsed, "--token-name");
+      const deploymentType = option(parsed, "--deployment-type") ?? "prod";
+      const cwd = option(parsed, "--cwd");
+      const configuredTargets = optionValues(parsed, "--target").map(reference);
+      if (!deployment || !tokenName || !["prod", "dev", "preview"].includes(deploymentType)) usageError();
+      issuer = {
+        provider,
+        deployment,
+        deploymentType: deploymentType as "prod" | "dev" | "preview",
+        tokenName,
+        ...(cwd ? { cwd } : {}),
+        ...(configuredTargets.length ? { targets: configuredTargets } : {})
+      };
+    } else usageError();
     await addIssuer(option(parsed, "--config"), name, issuer);
     process.stdout.write(`issuer-add\t${name}\t${provider}\tadded\n`);
     return;
@@ -445,7 +485,7 @@ async function run(): Promise<void> {
           confirmDeleteSource: option(parsed, "--confirm-delete-source") ?? "",
           acceptUnverifiedSourceDeletion: flag(parsed, "--accept-unverified-source-deletion")
         });
-    process.stdout.write(`${command}\t${from}\t${name}\t${to}\t${result.destinationName}\t${result.verified ? "verified" : "unverified"}\n`);
+    process.stdout.write(`${command}\t${from}\t${name}\t${to}\t${result.destinationName}\t${result.status}\n`);
     return;
   }
 
@@ -598,15 +638,19 @@ async function run(): Promise<void> {
   }
 
   if (command === "issue") {
-    assertOptions(parsed, ["--to", "--config"]);
+    assertOptions(parsed, ["--to", "--overwrite", "--config"]);
     const issuer = parsed.positionals[0];
     if (!issuer || parsed.positionals.length !== 1) usageError();
-    const destinations = issueTargets(parsed);
+    const issuerConfig = loaded.config.issuers?.[issuer];
+    if (!issuerConfig) throw new KeyperError("ALIAS_NOT_FOUND");
+    const overwrite = flag(parsed, "--overwrite");
+    if (overwrite && issuerConfig.provider !== "convex-deploy-key") usageError();
+    const destinations = keyper.issueDestinations(issuer, issueTargets(parsed, issuerConfig.provider));
     if (planning) {
       printPlan(loaded.config, command, [], destinations);
       return;
     }
-    printFanout(command, await keyper.issue(issuer, destinations));
+    printFanout(command, await keyper.issue(issuer, destinations, overwrite));
     return;
   }
 
@@ -617,7 +661,10 @@ async function run(): Promise<void> {
     const result = await keyper.doctor();
     if (flag(parsed, "--json")) printJson(result);
     else {
-      for (const [alias, status] of Object.entries(result.aliases)) process.stdout.write(`${alias}\t${status}\n`);
+      for (const [alias, status] of Object.entries(result.aliases)) {
+        const reason = result.errors[alias];
+        process.stdout.write(reason ? `${alias}\t${status}\t${reason.code}\t${reason.message}\n` : `${alias}\t${status}\n`);
+      }
       for (const [alias, status] of Object.entries(result.files)) process.stdout.write(`file\t${alias}\t${status}\n`);
       for (const [tool, status] of Object.entries(result.tools)) process.stdout.write(`tool\t${tool}\t${status}\n`);
     }

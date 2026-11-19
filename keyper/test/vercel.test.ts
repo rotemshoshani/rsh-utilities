@@ -14,23 +14,30 @@ afterEach(async () => {
   while (directories.length) await rm(directories.pop()!, { recursive: true, force: true });
 });
 
-function fixture(failure?: string) {
+interface Call { args: string[]; options?: SafeProcessOptions }
+
+function fixture(failure?: string, overrides: { teams?: unknown; projects?: unknown; scope?: string } = {}) {
   let payload: Buffer | undefined;
   const response = Buffer.from(randomBytes(24).toString("hex"));
   let apiArgs: string[] = [];
   let contextDirectory = "";
   let validRequest = false;
+  const calls: Call[] = [];
   const runner = async (_command: string, args: readonly string[], options?: SafeProcessOptions) => {
-    const directory = args[args.indexOf("--cwd") + 1];
-    if (args[0] === "link") {
-      contextDirectory = directory;
-      directories.push(directory);
-      await mkdir(join(directory, ".vercel"));
-      await writeFile(join(directory, ".vercel", "project.json"), JSON.stringify({ orgId: "team-1", projectId: "project-1" }));
-      return Buffer.alloc(0);
+    calls.push({ args: [...args], ...(options ? { options } : {}) });
+    const globalConfig = args.indexOf("--global-config");
+    if (globalConfig !== -1) {
+      contextDirectory = args[globalConfig + 1]!;
+      if (!directories.includes(contextDirectory)) directories.push(contextDirectory);
+    }
+    if (args[0] === "teams" && args[1] === "list") {
+      return Buffer.from(JSON.stringify(overrides.teams ?? { teams: [{ id: "team-1", slug: "team-slug", current: true }], pagination: {} }));
+    }
+    if (args[0] === "project" && args[1] === "list") {
+      return Buffer.from(JSON.stringify(overrides.projects ?? { projects: [{ id: "project-other", name: "app-two" }, { id: "project-1", name: "app" }], pagination: {} }));
     }
     if (args[0] === "env" && args[1] === "list") {
-      return Buffer.from(JSON.stringify([{ key: "API_KEY", id: "env-1", type: "sensitive" }]));
+      return Buffer.from(JSON.stringify({ envs: [{ key: "API_KEY", id: "env-1", type: "sensitive" }] }));
     }
     if (args[0] === "api") {
       apiArgs = [...args];
@@ -46,9 +53,60 @@ function fixture(failure?: string) {
     }
     throw new Error("Unexpected provider command");
   };
-  const provider = new VercelProvider({ provider: "vercel", project: "app", environment: "production" }, runner);
-  return { provider, response, args: () => apiArgs, payload: () => payload, directory: () => contextDirectory, validRequest: () => validRequest };
+  const provider = new VercelProvider({
+    provider: "vercel",
+    project: "app",
+    environment: "production",
+    cwd: "/projects/client/app",
+    ...(overrides.scope ? { scope: overrides.scope } : {})
+  }, runner);
+  return { provider, response, calls, args: () => apiArgs, payload: () => payload, directory: () => contextDirectory, validRequest: () => validRequest };
 }
+
+describe("Vercel project resolution", () => {
+  it("runs every command from the configuration directory and targets the project by ID environment variables", async () => {
+    delete process.env.VERCEL_TOKEN;
+    const f = fixture(undefined, { scope: "team-slug" });
+    expect(await f.provider.list()).toEqual([{ name: "API_KEY", portability: "locked" }]);
+    // A temporary --cwd directory made directory-based account selection pick the wrong login.
+    expect(f.calls.every((call) => !call.args.includes("--cwd") && !call.args.includes("link"))).toBe(true);
+    expect(f.calls.every((call) => call.options?.cwd === "/projects/client/app")).toBe(true);
+    expect(f.calls.every((call) => call.options?.env?.PWD === "/projects/client/app")).toBe(true);
+    const projectList = f.calls.find((call) => call.args[0] === "project")!;
+    expect(projectList.args).toEqual(expect.arrayContaining(["--filter", "app", "--scope", "team-slug", "--format", "json"]));
+    const envList = f.calls.find((call) => call.args[0] === "env")!;
+    expect(envList.options?.env?.VERCEL_ORG_ID).toBe("team-1");
+    expect(envList.options?.env?.VERCEL_PROJECT_ID).toBe("project-1");
+  });
+
+  it("names the configured scope when the selected login cannot see it", async () => {
+    delete process.env.VERCEL_TOKEN;
+    const f = fixture(undefined, { scope: "other-team", teams: { teams: [{ id: "team-1", slug: "team-slug", current: true }] } });
+    const error = await f.provider.list().catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ code: "PROVIDER_SCOPE" });
+    expect(String(error)).toContain("other-team");
+    expect(String(error)).toContain("/projects/client/app");
+    expect(f.calls.some((call) => call.args[0] === "env")).toBe(false);
+  });
+
+  it("reports a project that is not visible in the scope", async () => {
+    delete process.env.VERCEL_TOKEN;
+    const f = fixture(undefined, { projects: { projects: [{ id: "project-2", name: "app-two" }], pagination: { next: null } } });
+    await expect(f.provider.list()).rejects.toMatchObject({ code: "PROVIDER_SCOPE" });
+  });
+
+  it("classifies a CLI scope error without forwarding its text", async () => {
+    delete process.env.VERCEL_TOKEN;
+    const canary = randomBytes(16).toString("hex");
+    const provider = new VercelProvider({ provider: "vercel", project: "app", environment: "production", cwd: "/x" }, async (_command, _args, options) => {
+      const stderr = Buffer.from(`Error: The specified scope does not exist ${canary}`);
+      throw new KeyperError(options?.classifyFailure?.(stderr, Buffer.alloc(0)) ?? "PROVIDER_FAILED");
+    });
+    const error = await provider.doctor().catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ code: "PROVIDER_SCOPE" });
+    expect(String(error).includes(canary)).toBe(false);
+  });
+});
 
 describe("Vercel CLI authenticated writes", () => {
   it("uses native CLI authentication and sends secret values only through stdin", async () => {
@@ -77,6 +135,7 @@ describe("Vercel CLI authenticated writes", () => {
     const f = fixture();
     await f.provider.write("API_KEY", Buffer.from("fixture-value"), { overwrite: true, sensitive: true });
     expect(f.args()).toContain("--global-config");
+    expect(f.calls.every((call) => call.args.includes("--global-config"))).toBe(true);
     expect(f.args().some(arg => arg.includes(token))).toBe(false);
     const path = join(f.directory(), "auth.json");
     expect((await stat(path)).mode & 0o777).toBe(0o600);

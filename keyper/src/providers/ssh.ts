@@ -1,4 +1,4 @@
-import { KeyperError } from "../errors.js";
+import { KeyperError, type ErrorCode } from "../errors.js";
 import { runSafeProcess } from "../safe-process.js";
 import type { InventoryEntry, KeyProvider, SshAlias, WriteOptions } from "../types.js";
 
@@ -121,6 +121,22 @@ else: raise RuntimeError()
 
 const REMOTE_BOOTSTRAP = `python3 -c "import base64;exec(base64.b64decode('${Buffer.from(REMOTE_SCRIPT).toString("base64")}'))"`;
 
+// Classify only the local ssh client's own diagnostics ("ssh: ..." lines and
+// key authentication refusals); remote output is never inspected or forwarded.
+export function classifySshFailure(stderr: Buffer): ErrorCode {
+  const text = stderr.toString("utf8");
+  try {
+    const client = text.split(/\r?\n/).filter((line) => /^ssh: |^kex_exchange_identification|^Permission denied \(/.test(line)).join("\n");
+    if (/^Permission denied \(/m.test(client)) return "PROVIDER_AUTH";
+    if (/connection refused|connection timed out|operation timed out|could not resolve hostname|no route to host|network is unreachable|kex_exchange_identification/i.test(client)) {
+      return "PROVIDER_UNREACHABLE";
+    }
+    return "PROVIDER_FAILED";
+  } finally {
+    stderr.fill(0);
+  }
+}
+
 export class SshProvider implements KeyProvider {
   readonly kind = "ssh" as const;
 
@@ -137,7 +153,7 @@ export class SshProvider implements KeyProvider {
     return await runSafeProcess(
       "ssh",
       [this.config.host, `${REMOTE_BOOTSTRAP} '${metadata}'`],
-      input ? { input } : {}
+      { classifyFailure: classifySshFailure, ...(input ? { input } : {}) }
     );
   }
 

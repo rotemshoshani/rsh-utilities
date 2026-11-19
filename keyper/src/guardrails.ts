@@ -104,6 +104,30 @@ prefix_rule(
 )
 
 prefix_rule(
+    pattern = ["convex", "deployment", "token", "create"],
+    decision = "forbidden",
+    justification = "Use keyper issue; a raw deploy-key create prints the key.",
+)
+
+prefix_rule(
+    pattern = ["npx", ["--no-install", "-y", "--yes"], "convex", "deployment", "token", "create"],
+    decision = "forbidden",
+    justification = "Use keyper issue; a raw deploy-key create prints the key.",
+)
+
+prefix_rule(
+    pattern = ["npx", "convex", "deployment", "token", "create"],
+    decision = "forbidden",
+    justification = "Use keyper issue; a raw deploy-key create prints the key.",
+)
+
+prefix_rule(
+    pattern = ["gh", "secret", "set"],
+    decision = "forbidden",
+    justification = "Use keyper put, copy, or issue with a GitHub alias so the value stays out of arguments and output.",
+)
+
+prefix_rule(
     pattern = [["twilio", "lk"]],
     decision = "forbidden",
     justification = "Use keyper twilio or keyper livekit so provider credentials and private routing data cannot enter agent output.",
@@ -195,8 +219,8 @@ async function readOptionalText(path: string): Promise<string> {
 }
 
 export const CLAUDE_DENY_RULES = [
-  ...["vercel env", "convex env", "wrangler auth token", "wrangler@latest auth token"].flatMap(command =>
+  ...["vercel env", "convex env", "convex deployment token create", "wrangler auth token", "wrangler@latest auth token"].flatMap(command =>
     ["", "npx ", "npx -y ", "npx --yes ", "npx --no-install ", "bunx ", "pnpm exec "].map(prefix => `Bash(${prefix}${command} *)`)
   ),
-  "Bash(twilio *)", "Bash(lk *)"
+  "Bash(gh secret set *)", "Bash(twilio *)", "Bash(lk *)"
 ];

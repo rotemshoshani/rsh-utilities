@@ -1,11 +1,13 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { requireAlias, requireName, requireTool } from "./config.js";
-import { KeyperError } from "./errors.js";
+import { asSafeError, KeyperError } from "./errors.js";
 import { fileGitStatus, type FileGitStatus } from "./git-status.js";
 import { createProvider } from "./provider.js";
 import { assertSafeTool, environmentValue, runTool, type ToolRunResult } from "./run.js";
 import { issueCloudflareAccessServiceToken, probeCloudflare, type CloudflareProbeResult } from "./issuers/cloudflare-access-service-token.js";
-import type { InventoryEntry, KeyperConfig, SecretReference } from "./types.js";
+import { issueConvexDeployKey } from "./issuers/convex-deploy-key.js";
+import { runSafeProcess } from "./safe-process.js";
+import type { AliasConfig, CloudflareAccessServiceTokenIssuer, ConvexDeployKeyIssuer, InventoryEntry, KeyperConfig, SecretReference } from "./types.js";
 
 export interface CopyRequest {
   name: string;
@@ -39,26 +41,33 @@ export interface ComposeSource {
   name: string;
 }
 
-export type IssuerOutput = "CLIENT_ID" | "CLIENT_SECRET" | "RESOURCE_ID";
+export type IssuerOutput = "CLIENT_ID" | "CLIENT_SECRET" | "RESOURCE_ID" | "CONVEX_DEPLOY_KEY";
 
 export interface IssueDestination extends Destination {
   output: IssuerOutput;
 }
 
-export type FanoutStatus = "verified" | "unverified" | "failed" | "rolled-back" | "rollback-failed" | "not-attempted";
+// "confirmed" means the provider confirmed the write by name and update time;
+// the value itself cannot be read back (GitHub Actions secrets).
+export type FanoutStatus = "verified" | "confirmed" | "unverified" | "failed" | "rolled-back" | "rollback-failed" | "not-attempted";
+export type WriteStatus = "verified" | "confirmed" | "unverified";
 
 export interface FanoutResult {
   ok: boolean;
   destinations: Array<{ alias: string; name: string; status: FanoutStatus }>;
+  // Set when an issued credential was revoked after a failed fan-out.
+  revocation?: "revoked" | "revoke-failed";
 }
 
-export type CompareResult = "equal" | "different" | "missing" | "locked";
+export type CompareResult = "equal" | "different" | "missing" | "locked" | "unsupported";
 export type AuditStatus = CompareResult | "failed";
 
 export type ToolStatus = "ok" | "unsafe" | "missing" | "locked" | "failed";
 
 export interface DoctorReport {
   aliases: Record<string, "ok" | "failed">;
+  // Sanitized reason for each failed alias: a Keyper error code and its fixed message.
+  errors: Record<string, { code: string; message: string }>;
   files: Record<string, FileGitStatus>;
   tools: Record<string, ToolStatus>;
 }
@@ -70,6 +79,13 @@ export interface ToolResult extends ToolRunResult {
 export type ToolRunner = typeof runTool;
 
 export type ProviderFactory = (config: Parameters<typeof createProvider>[0]) => ReturnType<typeof createProvider>;
+
+export type IssuerProcessRunner = typeof runSafeProcess;
+
+// Write-only aliases accept values but can never return them.
+export function isWriteOnly(config: AliasConfig): boolean {
+  return config.provider === "github";
+}
 
 function equalBuffers(left: Buffer, right: Buffer): boolean {
   return left.length === right.length && timingSafeEqual(left, right);
@@ -95,6 +111,9 @@ function sameLocation(left: ReturnType<typeof requireAlias>, right: ReturnType<t
     return left.host === right.host && left.path === right.path;
   }
   if (left.provider === "wrangler" && right.provider === "wrangler") return true;
+  if (left.provider === "github" && right.provider === "github") {
+    return left.repo.toLowerCase() === right.repo.toLowerCase() && left.environment === right.environment;
+  }
   return false;
 }
 
@@ -104,8 +123,15 @@ export class Keyper {
   constructor(
     private readonly config: KeyperConfig,
     private readonly providerFactory: ProviderFactory = createProvider,
-    private readonly toolRunner: ToolRunner = runTool
+    private readonly toolRunner: ToolRunner = runTool,
+    private readonly issuerRunner: IssuerProcessRunner = runSafeProcess
   ) {}
+
+  private requireReadable(alias: string): void {
+    if (isWriteOnly(requireAlias(this.config, alias))) {
+      throw new KeyperError("SOURCE_WRITE_ONLY", `Alias ${alias} cannot be read.`);
+    }
+  }
 
   private provider(alias: string): ReturnType<ProviderFactory> {
     const existing = this.providers.get(alias);
@@ -134,6 +160,9 @@ export class Keyper {
   async compare(name: string, leftAlias: string, rightAlias: string, rightName = name): Promise<CompareResult> {
     requireName(name);
     requireName(rightName);
+    if (isWriteOnly(requireAlias(this.config, leftAlias)) || isWriteOnly(requireAlias(this.config, rightAlias))) {
+      return "unsupported";
+    }
     const left = this.provider(leftAlias);
     const right = this.provider(rightAlias);
     const leftEntry = (await left.list()).find((entry) => entry.name === name);
@@ -158,6 +187,7 @@ export class Keyper {
       requireAlias(this.config, reference.alias);
       requireName(reference.name);
     }
+    if (references.some((reference) => isWriteOnly(requireAlias(this.config, reference.alias)))) return "unsupported";
     const values: Buffer[] = [];
     try {
       const inventories = new Map<string, InventoryEntry[]>();
@@ -187,7 +217,7 @@ export class Keyper {
     name: string,
     options: { overwrite: boolean; sensitive: boolean; valueType?: "string" | "boolean" | "json" },
     afterWrite?: () => void
-  ): Promise<boolean> {
+  ): Promise<WriteStatus> {
     const destinationConfig = requireAlias(this.config, alias);
     if (options.sensitive && destinationConfig.provider !== "vercel") {
       throw new KeyperError("CONFIG_INVALID");
@@ -195,12 +225,12 @@ export class Keyper {
     const destination = this.provider(alias);
     let verification: Buffer | undefined;
     try {
-      const { verifiable } = await destination.write(name, value, options);
+      const { verifiable, confirmed } = await destination.write(name, value, options);
       afterWrite?.();
-      if (!verifiable) return false;
+      if (!verifiable) return confirmed ? "confirmed" : "unverified";
       verification = await destination.read(name);
       if (!equalBuffers(value, verification)) throw new KeyperError("VALUES_DIFFER");
-      return true;
+      return "verified";
     } finally {
       verification?.fill(0);
     }
@@ -253,12 +283,11 @@ export class Keyper {
         for (; completed < targets.length; completed += 1) {
           const target = targets[completed]!;
           currentWritten = false;
-          const verified = await this.writeValue(value, target.alias, target.name, {
+          statuses[completed]!.status = await this.writeValue(value, target.alias, target.name, {
             overwrite,
             sensitive: target.sensitive,
             valueType
           }, () => { currentWritten = true; });
-          statuses[completed]!.status = verified ? "verified" : "unverified";
         }
         return { ok: true, destinations: statuses.map(({ alias, name: targetName, status }) => ({ alias, name: targetName, status })) };
       } catch {
@@ -293,6 +322,7 @@ export class Keyper {
 
   async copyMany(request: CopyManyRequest): Promise<FanoutResult> {
     const name = requireName(request.name);
+    this.requireReadable(request.from);
     let value: Buffer | undefined;
     try {
       value = await this.provider(request.from).read(name);
@@ -325,6 +355,7 @@ export class Keyper {
     overwrite: boolean
   ): Promise<FanoutResult> {
     if (sources.length === 0) throw new KeyperError("CONFIG_INVALID");
+    for (const source of sources) this.requireReadable(source.alias);
     const values: Buffer[] = [];
     let composed: Buffer | undefined;
     try {
@@ -351,10 +382,64 @@ export class Keyper {
     return await this.fanout(name, value, destinations, overwrite, valueType);
   }
 
-  async issue(issuerName: string, destinations: IssueDestination[]): Promise<FanoutResult> {
+  async issue(issuerName: string, destinations: IssueDestination[], overwrite = false): Promise<FanoutResult> {
     const issuer = this.config.issuers?.[issuerName];
     if (!issuer) throw new KeyperError("ALIAS_NOT_FOUND");
-    const outputs: IssuerOutput[] = ["CLIENT_ID", "CLIENT_SECRET", "RESOURCE_ID"];
+    if (issuer.provider === "convex-deploy-key") return await this.issueConvexDeployKey(issuer, destinations, overwrite);
+    if (overwrite) throw new KeyperError("CONFIG_INVALID");
+    return await this.issueCloudflare(issuer, destinations);
+  }
+
+  // Resolve the destinations for a Convex deploy key: explicit --to values, or the issuer's configured targets.
+  issueDestinations(issuerName: string, destinations: IssueDestination[]): IssueDestination[] {
+    const issuer = this.config.issuers?.[issuerName];
+    if (!issuer) throw new KeyperError("ALIAS_NOT_FOUND");
+    return issuer.provider === "convex-deploy-key" ? this.issueDestinationsFor(issuer, destinations) : destinations;
+  }
+
+  private async issueConvexDeployKey(
+    issuer: ConvexDeployKeyIssuer,
+    requested: IssueDestination[],
+    overwrite: boolean
+  ): Promise<FanoutResult> {
+    const destinations: Destination[] = this.issueDestinationsFor(issuer, requested).map((destination) => ({
+      alias: destination.alias,
+      name: requireName(destination.name ?? destination.output)
+    }));
+    // Preflight every destination before a key exists at the provider.
+    for (const destination of destinations) {
+      const existing = await this.provider(destination.alias).list();
+      if (!overwrite && existing.some((entry) => entry.name === destination.name)) throw new KeyperError("DESTINATION_EXISTS");
+    }
+    const issued = await issueConvexDeployKey(issuer, this.issuerRunner);
+    try {
+      let result: FanoutResult;
+      try {
+        result = await this.fanout("CONVEX_DEPLOY_KEY", issued.value, destinations, overwrite);
+      } catch (error) {
+        await issued.revoke().catch(() => undefined);
+        throw error;
+      }
+      if (result.ok) return result;
+      const revocation = await issued.revoke().then(() => "revoked" as const, () => "revoke-failed" as const);
+      return { ...result, revocation };
+    } finally {
+      issued.value.fill(0);
+    }
+  }
+
+  private issueDestinationsFor(issuer: ConvexDeployKeyIssuer, destinations: IssueDestination[]): IssueDestination[] {
+    if (destinations.some((destination) => destination.output !== "CONVEX_DEPLOY_KEY")) throw new KeyperError("ISSUER_OUTPUTS_REQUIRED");
+    const resolved = destinations.length > 0
+      ? destinations
+      : (issuer.targets ?? []).map((target) => ({ output: "CONVEX_DEPLOY_KEY" as const, alias: target.alias, name: target.name }));
+    if (resolved.length === 0) throw new KeyperError("ISSUER_OUTPUTS_REQUIRED");
+    return resolved;
+  }
+
+  private async issueCloudflare(issuer: CloudflareAccessServiceTokenIssuer, destinations: IssueDestination[]): Promise<FanoutResult> {
+    const outputs = ["CLIENT_ID", "CLIENT_SECRET", "RESOURCE_ID"] as const;
+    if (destinations.some((destination) => !(outputs as readonly IssuerOutput[]).includes(destination.output))) throw new KeyperError("ISSUER_OUTPUTS_REQUIRED");
     if (outputs.some((output) => !destinations.some((destination) => destination.output === output))) {
       throw new KeyperError("ISSUER_OUTPUTS_REQUIRED");
     }
@@ -373,7 +458,7 @@ export class Keyper {
       accountId = await this.provider(issuer.accountId.alias).read(requireName(issuer.accountId.name));
       apiToken = await this.provider(issuer.apiToken.alias).read(requireName(issuer.apiToken.name));
       issued = await issueCloudflareAccessServiceToken(issuer, accountId, apiToken);
-      const values: Record<IssuerOutput, Buffer> = {
+      const values: Record<"CLIENT_ID" | "CLIENT_SECRET" | "RESOURCE_ID", Buffer> = {
         CLIENT_ID: issued.clientId,
         CLIENT_SECRET: issued.clientSecret,
         RESOURCE_ID: issued.resourceId
@@ -398,8 +483,10 @@ export class Keyper {
           if (status) status.status = "rollback-failed";
         }
       }
-      if (issued) await issued.revoke().catch(() => undefined);
-      if (statuses.length) return { ok: false, destinations: statuses };
+      const revocation = issued
+        ? await issued.revoke().then(() => "revoked" as const, () => "revoke-failed" as const)
+        : undefined;
+      if (statuses.length) return { ok: false, destinations: statuses, ...(revocation ? { revocation } : {}) };
       throw error;
     } finally {
       accountId?.fill(0);
@@ -412,7 +499,7 @@ export class Keyper {
 
   async cloudflareDoctor(issuerName: string, zoneName: string): Promise<CloudflareProbeResult> {
     const issuer = this.config.issuers?.[issuerName];
-    if (!issuer) throw new KeyperError("ALIAS_NOT_FOUND");
+    if (!issuer || issuer.provider !== "cloudflare-access-service-token") throw new KeyperError("ALIAS_NOT_FOUND");
     let accountId: Buffer | undefined;
     let apiToken: Buffer | undefined;
     try {
@@ -425,7 +512,7 @@ export class Keyper {
     }
   }
 
-  async copy(request: CopyRequest): Promise<{ verified: boolean; destinationName: string }> {
+  async copy(request: CopyRequest): Promise<{ verified: boolean; status: WriteStatus; destinationName: string }> {
     const sourceName = requireName(request.name);
     const destinationName = requireName(request.toName ?? request.name);
     const sourceConfig = requireAlias(this.config, request.from);
@@ -433,6 +520,7 @@ export class Keyper {
     if (sourceName === destinationName && sameLocation(sourceConfig, destinationConfig)) {
       throw new KeyperError("SAME_LOCATION");
     }
+    this.requireReadable(request.from);
     const source = this.provider(request.from);
     const destination = this.provider(request.to);
     let value: Buffer | undefined;
@@ -447,11 +535,11 @@ export class Keyper {
 
       value = await source.read(sourceName);
       try {
-        const verified = await this.writeValue(value, request.to, destinationName, {
+        const status = await this.writeValue(value, request.to, destinationName, {
           overwrite: request.overwrite,
           sensitive: request.sensitive
         }, () => { writeCompleted = true; });
-        return { verified, destinationName };
+        return { verified: status === "verified", status, destinationName };
       } catch (error) {
         if (writeCompleted) {
           try {
@@ -488,14 +576,14 @@ export class Keyper {
     }
   }
 
-  async move(request: MoveRequest): Promise<{ verified: boolean; destinationName: string }> {
+  async move(request: MoveRequest): Promise<{ verified: boolean; status: WriteStatus; destinationName: string }> {
     if (request.confirmDeleteSource !== request.name) {
       throw new KeyperError("CONFIRMATION_REQUIRED");
     }
+    this.requireReadable(request.from);
     const destinationConfig = requireAlias(this.config, request.to);
     if (
-      request.sensitive &&
-      destinationConfig.provider === "vercel" &&
+      ((request.sensitive && destinationConfig.provider === "vercel") || isWriteOnly(destinationConfig)) &&
       !request.acceptUnverifiedSourceDeletion
     ) {
       throw new KeyperError("UNVERIFIED_DELETE_REQUIRES_ACK");
@@ -522,6 +610,7 @@ export class Keyper {
     const values: Buffer[] = [];
     try {
       const env: Record<string, string> = {};
+      for (const variable of injected) this.requireReadable(tool.env[variable]!.alias);
       for (const variable of injected) {
         const reference = tool.env[variable]!;
         const value = await this.provider(reference.alias).read(requireName(reference.name));
@@ -545,6 +634,7 @@ export class Keyper {
 
   async doctor(): Promise<DoctorReport> {
     const aliases: DoctorReport["aliases"] = {};
+    const errors: DoctorReport["errors"] = {};
     const files: DoctorReport["files"] = {};
     const tools: DoctorReport["tools"] = {};
     const inventories = new Map<string, InventoryEntry[] | undefined>();
@@ -552,8 +642,10 @@ export class Keyper {
       try {
         await this.provider(alias).doctor();
         aliases[alias] = "ok";
-      } catch {
+      } catch (error) {
         aliases[alias] = "failed";
+        const safe = asSafeError(error);
+        errors[alias] = { code: safe.code, message: safe.message };
       }
       const config = this.config.aliases[alias]!;
       if (config.provider === "local" || config.provider === "structured") files[alias] = await fileGitStatus(config.path);
@@ -580,6 +672,6 @@ export class Keyper {
       }
       tools[name] = status;
     }
-    return { aliases, files, tools };
+    return { aliases, errors, files, tools };
   }
 }
