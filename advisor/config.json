@@ -64,11 +64,25 @@
           "model": "z-ai/glm-5.3-flash",
           "args": [
             "--extension",
-            "{advisor_dir}/pi_glm_5_3_flash.js",
+            "{advisor_dir}/pi_openrouter_models.js",
             "--model",
             "z-ai/glm-5.3-flash",
             "--thinking",
             "max"
+          ],
+          "env_file": "{utilities_dir}/.env.local",
+          "env_key": "OPENROUTER_API_KEY"
+        },
+        {
+          "label": "OpenRouter MoonshotAI Kimi K3.1 Pro",
+          "model": "moonshotai/kimi-k3.1-pro",
+          "args": [
+            "--extension",
+            "{advisor_dir}/pi_openrouter_models.js",
+            "--model",
+            "moonshotai/kimi-k3.1-pro",
+            "--thinking",
+            "high"
           ],
           "env_file": "{utilities_dir}/.env.local",
           "env_key": "OPENROUTER_API_KEY"

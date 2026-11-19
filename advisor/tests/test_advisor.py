@@ -102,7 +102,7 @@ class AdvisorTests(unittest.TestCase):
         self.assertEqual(config.run_seconds, 5400)
         self.assertEqual([agent.model for agent in config.agents], ["z-ai/glm-5.3-flash"])
         self.assertIn("export OPENROUTER_API_KEY; pi --approve --provider openrouter --extension", config.agents[0].command)
-        self.assertIn("pi_glm_5_3_flash.js --model z-ai/glm-5.3-flash --thinking max", config.agents[0].command)
+        self.assertIn("pi_openrouter_models.js --model z-ai/glm-5.3-flash --thinking max", config.agents[0].command)
         self.assertNotIn("python3", config.agents[0].command)
         self.assertNotIn("__exec-with-env", config.agents[0].command)
         self.assertEqual(config.agents[0].command_name, "pi")
@@ -428,7 +428,7 @@ class AdvisorTests(unittest.TestCase):
         self.assertTrue(any("OpenRouter Z.ai GLM 5.3 Flash (z-ai/glm-5.3-flash)" in label for label in labels_seen))
         self.assertIn("source -- '/home/rshoshani/projects/rsh-utilities/.env.local'", agents[0].command)
         self.assertIn("export OPENROUTER_API_KEY; pi --approve --provider openrouter --extension", agents[0].command)
-        self.assertIn("pi_glm_5_3_flash.js --model z-ai/glm-5.3-flash --thinking max", agents[0].command)
+        self.assertIn("pi_openrouter_models.js --model z-ai/glm-5.3-flash --thinking max", agents[0].command)
         self.assertNotIn("python3", agents[0].command)
         self.assertNotIn("__exec-with-env", agents[0].command)
         self.assertNotIn("cdx", agents[0].command)
@@ -437,6 +437,38 @@ class AdvisorTests(unittest.TestCase):
         self.assertEqual(agents[0].completion_marker, "")
         self.assertEqual(agents[0].completion_file, ".pi-ready-{run_index}")
         self.assertEqual(agents[0].model, "z-ai/glm-5.3-flash")
+
+    def test_model_picker_includes_openrouter_kimi_k3_1_pro(self) -> None:
+        from unittest.mock import patch
+
+        raw = json.loads((Path(__file__).parents[1] / "config.json").read_text())
+        topic_raw = topic_raw_for(raw, "arch")
+        labels_seen: list[str] = []
+
+        def fake_select(prompt: str, options: list[tuple[str, str]], multi: bool = False) -> list[str]:
+            nonlocal labels_seen
+            labels_seen = [label for label, _ in options]
+            kimi_key = next(key for label, key in options if "Kimi K3.1 Pro" in label)
+            return [kimi_key]
+
+        with patch("advisor.fzf_select", side_effect=fake_select):
+            agents = select_models(raw, topic_raw)
+
+        self.assertTrue(any("OpenRouter MoonshotAI Kimi K3.1 Pro (moonshotai/kimi-k3.1-pro)" in label for label in labels_seen))
+        self.assertIn("export OPENROUTER_API_KEY; pi --approve --provider openrouter --extension", agents[0].command)
+        self.assertIn("pi_openrouter_models.js --model moonshotai/kimi-k3.1-pro --thinking high", agents[0].command)
+        self.assertEqual(agents[0].command_name, "pi")
+        self.assertEqual(agents[0].prompt_delivery, "at_file")
+        self.assertEqual(agents[0].completion_file, ".pi-ready-{run_index}")
+        self.assertEqual(agents[0].model, "moonshotai/kimi-k3.1-pro")
+
+    def test_pi_extension_registers_every_configured_openrouter_model(self) -> None:
+        advisor_dir = Path(__file__).parents[1]
+        raw = json.loads((advisor_dir / "config.json").read_text())
+        extension = (advisor_dir / "pi_openrouter_models.js").read_text()
+        pi = next(command for command in raw["commands"] if command["name"] == "pi")
+        for model in pi["models"]:
+            self.assertIn(f'id: "{model["model"]}"', extension)
 
     def test_custom_prompt_puts_task_before_operational_instructions(self) -> None:
         raw = json.loads((Path(__file__).parents[1] / "config.json").read_text())

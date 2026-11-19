@@ -64,7 +64,7 @@ It also pre-seeds model lists for:
 
 - Codex/OpenAI: Codex default, GPT-5.6 Sol, GPT-5.6 Terra, GPT-5.6 Luna,
   GPT-5.5, GPT-5.4, GPT-5.4 mini
-- OpenRouter: Z.ai GLM 5.3 Flash
+- OpenRouter: Z.ai GLM 5.3 Flash, MoonshotAI Kimi K3.1 Pro
 - Claude: Claude default, Fable 5, Opus 5, Opus 4.8, Sonnet 4.6, Haiku 4.5
 
 The wizard shows all configured model options for the selected topic and derives
@@ -79,7 +79,7 @@ Selecting GLM 5.3 Flash runs Pi with its built-in OpenRouter provider:
 
 ```bash
 source <utilities>/.env.local
-pi --approve --provider openrouter --extension <advisor>/pi_glm_5_3_flash.js \
+pi --approve --provider openrouter --extension <advisor>/pi_openrouter_models.js \
   --model z-ai/glm-5.3-flash --thinking max @<runtime>/last-prompt.txt
 ```
 
@@ -90,10 +90,20 @@ interface, model turns, and tool activity remain visible. The key value is never
 included in the generated command or resolved run configuration. When the agent
 fully settles, the scoped extension shows a validation notification inside Pi
 and writes a private completion file that Advisor checks every five
-seconds. The same extension registers the newly released model, which is still
-absent from Pi's refreshed bundled model catalog. Its thinking-level map exposes
-the model's OpenRouter-supported `low`, `high`, and `max` levels; the attack
-preset selects `max`.
+seconds. The same extension registers GLM 5.3 Flash and Kimi K3.1 Pro, which
+are absent from Pi's bundled model catalog. Pi replaces the extension model list
+on each registration, so both models share one extension file. The GLM
+thinking-level map exposes its OpenRouter-supported `low`, `high`, and `max`
+levels; the attack preset selects `max`. Kimi K3.1 Pro runs with
+`--thinking high`, and its response cap is 65,536 tokens because output costs
+$8.80 per million tokens.
+
+Selecting Kimi K3.1 Pro runs:
+
+```bash
+pi --approve --provider openrouter --extension <advisor>/pi_openrouter_models.js \
+  --model moonshotai/kimi-k3.1-pro --thinking high @<runtime>/last-prompt.txt
+```
 
 The `attack` preset also treats both per-run markdown reports as required. Pi
 becoming idle is not enough to complete a run: Advisor rejects missing, undersized,

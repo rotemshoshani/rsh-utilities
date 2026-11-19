@@ -1,6 +1,9 @@
 import { writeFileSync } from "node:fs";
 
-export default function registerGlm53Flash(pi) {
+// Registers OpenRouter models that Pi's bundled catalog does not list yet.
+// Pi replaces the provider's extension model list on each registerProvider
+// call, so every Advisor OpenRouter model lives in this one registration.
+export default function registerAdvisorOpenRouterModels(pi) {
   let lastRunFailed = false;
 
   pi.registerProvider("openrouter", {
@@ -29,6 +32,26 @@ export default function registerGlm53Flash(pi) {
         // OpenRouter preflights maximum response cost. The provider's 131k
         // ceiling can cause payment-required errors for ordinary coding turns.
         maxTokens: 16384,
+        compat: {
+          supportsDeveloperRole: false,
+          thinkingFormat: "openrouter",
+        },
+      },
+      {
+        id: "moonshotai/kimi-k3.1-pro",
+        name: "MoonshotAI: Kimi K3.1 Pro",
+        reasoning: true,
+        input: ["text", "image"],
+        cost: {
+          input: 0.253,
+          output: 8.8,
+          cacheRead: 0.18,
+          cacheWrite: 0,
+        },
+        contextWindow: 1048576,
+        // Output costs $8.80 per million tokens, so cap each response well
+        // below the 943k provider ceiling to keep OpenRouter preflights small.
+        maxTokens: 65536,
         compat: {
           supportsDeveloperRole: false,
           thinkingFormat: "openrouter",
