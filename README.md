@@ -49,7 +49,7 @@ Tiny tmux launcher for projects with two long-running dev processes (default: `n
 Terminal-native automation controller for GSD workflows. Watches a tmux pane running Claude Code and auto-injects `/gsd-plan-phase` / `/gsd-execute-phase` so phase-based projects can run unattended overnight. Multiple iterations live here; `v4` is current.
 
 ### [interval-timer](interval-timer/)
-Browser-based interval/HIIT timer. Open `index.html`, import a CSV of exercises (name, work, rest, repeat), and the runner cues each transition with audio clips from `Audio/` or browser TTS.
+Vercel-hosted interval timer with workout templates stored in Convex. Run timed or rep-based steps with recorded audio or browser speech. Import workouts from CSV or write them through the Convex CLI.
 
 ### [pomodoro-tui](pomodoro-tui/)
 Terminal Pomodoro timer (`pomopp`) that splits work into smaller chunks — `--work 10x5 --rest 10` runs five 10-minute cuts before a rest, so you only think about the next cut rather than a full session.

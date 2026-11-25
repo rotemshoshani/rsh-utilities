@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "aliases": {
+    "convex-production": {
+      "provider": "convex",
+      "deployment": "shoshani-rotem:rsh-interval-timer:production"
+    },
+    "vercel-production": {
+      "provider": "vercel",
+      "scope": "rotem-shoshanis-projects",
+      "project": "rsh-interval-timer",
+      "environment": "production"
+    }
+  }
+}

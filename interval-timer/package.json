@@ -1,0 +1,19 @@
+{
+  "name": "rsh-interval-timer",
+  "version": "1.0.0",
+  "scripts": {
+    "check": "node --check public/app.js && node --check api/workouts.js && tsc -p convex"
+  },
+  "dependencies": {
+    "convex": "1.51.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "typescript": "7.0.2"
+  },
+  "type": "module",
+  "engines": {
+    "node": "22.x"
+  },
+  "private": true
+}

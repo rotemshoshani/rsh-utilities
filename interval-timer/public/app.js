@@ -1,5 +1,3 @@
-const STORAGE_KEY = "interval-timer-templates";
-const LEGACY_STORAGE_KEY = "interval-studio-workflows";
 const AUDIO_FILES = {
   calfraises: "Audio/Calf%20Raises.mp3",
   curlsswingscycle: "Audio/Curls-Swings-Cycle.mp3",
@@ -28,8 +26,10 @@ const AUDIO_ALIASES = {
   rolling: "roll",
 };
 
-let savedWorkflows = loadWorkflows();
-let workflow = savedWorkflows[0] ? cloneWorkflow(savedWorkflows[0]) : null;
+let savedWorkflows = [];
+let workflow = null;
+let storageReady = false;
+let writePending = false;
 let draftWorkflow = null;
 let timeline = [];
 let currentStepIndex = 0;
@@ -47,6 +47,9 @@ let announcementToken = 0;
 
 const elements = {
   savedList: document.querySelector("#saved-list"),
+  storageStatus: document.querySelector("#storage-status"),
+  retryLoad: document.querySelector("#retry-load"),
+  creatorStatus: document.querySelector("#creator-status"),
   csvInput: document.querySelector("#csv-input"),
   creatorBackdrop: document.querySelector("#creator-backdrop"),
   closeCreator: document.querySelector("#close-creator"),
@@ -80,6 +83,7 @@ function init() {
   initializeSpeech();
   renderAll();
   bindEvents();
+  loadWorkouts();
 }
 
 function bindEvents() {
@@ -91,6 +95,7 @@ function bindEvents() {
   });
 
   elements.csvInput.addEventListener("change", importCsvTemplate);
+  elements.retryLoad.addEventListener("click", loadWorkouts);
 
   elements.workflowName.addEventListener("input", () => {
     if (!draftWorkflow) return;
@@ -179,6 +184,9 @@ function renderAll() {
 
 function renderTemplateList() {
   elements.savedList.innerHTML = "";
+  elements.newWorkout.disabled = !storageReady || writePending;
+  elements.csvInput.disabled = !storageReady || writePending;
+  if (!storageReady) return;
 
   if (!savedWorkflows.length) {
     const empty = document.createElement("p");
@@ -227,8 +235,8 @@ function createTemplateButton(item) {
 
   const stats = getWorkflowStats(item);
   button.innerHTML = `
-    <strong>${escapeHtml(item.name)}</strong>
-    <span>${formatSeconds(stats.totalSeconds)} - ${stats.rounds} rounds - ${item.intervals.length} steps</span>
+    <strong dir="auto">${escapeHtml(item.name)}</strong>
+    <span>${stats.totalSeconds ? `${formatSeconds(stats.totalSeconds)} timed · ` : ""}${stats.rounds} rounds · ${item.intervals.length} steps</span>
   `;
   button.addEventListener("click", () => selectWorkout(item));
   return button;
@@ -242,6 +250,7 @@ function selectWorkout(item) {
 }
 
 function openCreator(existingWorkflow = null) {
+  if (writePending) return;
   draftWorkflow = existingWorkflow
     ? cloneWorkflow(existingWorkflow)
     : {
@@ -251,6 +260,7 @@ function openCreator(existingWorkflow = null) {
       };
   elements.creatorTitle.textContent = existingWorkflow ? "Edit template" : "New template";
   elements.workflowName.value = draftWorkflow.name;
+  elements.creatorStatus.textContent = "";
   renderIntervals();
   elements.creatorBackdrop.classList.remove("is-hidden");
   elements.creatorBackdrop.setAttribute("aria-hidden", "false");
@@ -258,47 +268,69 @@ function openCreator(existingWorkflow = null) {
 }
 
 function closeCreator() {
+  if (writePending) return;
   draftWorkflow = null;
   elements.creatorBackdrop.classList.add("is-hidden");
   elements.creatorBackdrop.setAttribute("aria-hidden", "true");
 }
 
-function saveDraftWorkout() {
-  if (!draftWorkflow) return;
+async function saveDraftWorkout() {
+  if (!draftWorkflow || writePending) return;
   draftWorkflow.name = elements.workflowName.value.trim() || "Untitled";
-  saveWorkflow(draftWorkflow);
-  closeCreator();
+  elements.creatorStatus.textContent = "";
+  elements.saveWorkflow.disabled = true;
+  try {
+    await saveWorkflow(draftWorkflow);
+    closeCreator();
+  } catch (error) {
+    elements.creatorStatus.textContent = error.message;
+  } finally {
+    elements.saveWorkflow.disabled = false;
+  }
 }
 
-function saveWorkflow(nextWorkflow) {
-  const stored = cloneWorkflow(nextWorkflow);
-  const existingIndex = savedWorkflows.findIndex((item) => item.id === stored.id);
-  if (existingIndex >= 0) {
-    savedWorkflows[existingIndex] = stored;
-  } else {
-    savedWorkflows.push(stored);
+async function saveWorkflow(nextWorkflow) {
+  const normalized = cloneWorkflow(nextWorkflow);
+  for (const step of normalized.intervals) {
+    step.name = step.name.trim() || "Untitled";
+    if (step.reps === undefined) continue;
+    step.reps = step.reps.trim();
+    if (!step.reps) throw new Error(`Enter a rep target for ${step.name}.`);
+    step.workSeconds = 0;
   }
 
-  persistWorkflows();
-  stopTimer();
-  workflow = cloneWorkflow(stored);
-  currentStepIndex = 0;
-  renderAll();
+  writePending = true;
+  elements.storageStatus.textContent = "";
+  try {
+    const stored = await workoutsRequest({ action: "save", workout: normalized });
+    const existingIndex = savedWorkflows.findIndex((item) => item.id === stored.id);
+    if (existingIndex >= 0) savedWorkflows[existingIndex] = stored;
+    else savedWorkflows.push(stored);
+    selectWorkout(stored);
+  } finally {
+    writePending = false;
+    renderTemplateList();
+  }
 }
 
-function deleteSavedWorkout(id) {
+async function deleteSavedWorkout(id) {
+  if (writePending) return;
   const item = savedWorkflows.find((workflowItem) => workflowItem.id === id);
   const name = item?.name || "this template";
   if (!window.confirm(`Delete ${name}?`)) return;
 
-  savedWorkflows = savedWorkflows.filter((item) => item.id !== id);
-  persistWorkflows();
-  if (workflow?.id === id) {
-    workflow = savedWorkflows[0] ? cloneWorkflow(savedWorkflows[0]) : null;
-    stopTimer();
-    currentStepIndex = 0;
+  writePending = true;
+  elements.storageStatus.textContent = "";
+  try {
+    await workoutsRequest({ action: "delete", id });
+    savedWorkflows = savedWorkflows.filter((item) => item.id !== id);
+    if (workflow?.id === id) selectWorkout(savedWorkflows[0] ?? null);
+  } catch (error) {
+    elements.storageStatus.textContent = error.message;
+  } finally {
+    writePending = false;
+    renderTemplateList();
   }
-  renderAll();
 }
 
 function exportWorkflowCsv(item) {
@@ -315,13 +347,14 @@ function exportWorkflowCsv(item) {
 }
 
 function workflowToCsv(item) {
-  const rows = [["name", "work", "rest", "repeat"]];
+  const rows = [["name", "work", "rest", "repeat", "reps"]];
   item.intervals.forEach((interval) => {
     rows.push([
       interval.name,
-      formatSeconds(interval.workSeconds),
+      interval.reps === undefined ? formatSeconds(interval.workSeconds) : "",
       formatSeconds(interval.restSeconds),
       String(interval.repeat),
+      interval.reps ?? "",
     ]);
   });
   return rows.map((row) => row.map(csvEscape).join(",")).join("\n");
@@ -330,14 +363,15 @@ function workflowToCsv(item) {
 async function importCsvTemplate(event) {
   const file = event.target.files?.[0];
   event.target.value = "";
-  if (!file) return;
+  if (!file || writePending) return;
 
   try {
     const csvText = await file.text();
     const imported = workflowFromCsv(csvText, file.name.replace(/\.csv$/i, ""));
-    saveWorkflow(imported);
+    if (writePending) throw new Error("Wait for the current change, then import again.");
+    await saveWorkflow(imported);
   } catch (error) {
-    elements.upNext.textContent = error.message || "CSV import failed";
+    elements.storageStatus.textContent = error.message || "CSV import failed";
   }
 }
 
@@ -350,18 +384,25 @@ function workflowFromCsv(csvText, fallbackName) {
   const workIndex = findHeader(headers, ["work", "workseconds", "worktime", "duration", "seconds"]);
   const restIndex = findHeader(headers, ["rest", "restseconds", "resttime"]);
   const repeatIndex = findHeader(headers, ["repeat", "repeats", "rounds", "sets"]);
+  const repsIndex = findHeader(headers, ["reps", "repetitions"]);
 
-  if (nameIndex < 0 || workIndex < 0) {
-    throw new Error("CSV columns: name, work, rest, repeat");
+  if (nameIndex < 0 || (workIndex < 0 && repsIndex < 0)) {
+    throw new Error("Include a name column and a work or reps column.");
   }
 
   const intervals = rows.slice(1).map((row, index) => {
     const name = row[nameIndex]?.trim() || `Step ${index + 1}`;
     const workSeconds = parseDuration(row[workIndex]);
+    const reps = row[repsIndex]?.trim();
     const restSeconds = restIndex >= 0 ? parseDuration(row[restIndex]) : 0;
     const repeat = repeatIndex >= 0 ? Math.max(1, readPositiveInteger(row[repeatIndex], 1)) : 1;
-    if (workSeconds <= 0) throw new Error(`Work time missing on row ${index + 2}`);
-    return createInterval(name, workSeconds, restSeconds, repeat);
+    if (reps && row[workIndex]?.trim()) {
+      throw new Error(`Choose work time or reps on row ${index + 2}.`);
+    }
+    if (!reps && workSeconds <= 0) throw new Error(`Enter work time or reps on row ${index + 2}.`);
+    const step = createInterval(name, workSeconds, restSeconds, repeat);
+    if (reps) step.reps = reps;
+    return step;
   });
 
   return {
@@ -447,6 +488,9 @@ function renderIntervals() {
     node.querySelector(".interval-name").value = interval.name;
     node.querySelector(".work-minutes").value = Math.floor(interval.workSeconds / 60);
     node.querySelector(".work-seconds").value = interval.workSeconds % 60;
+    node.querySelector(".step-mode").value = interval.reps === undefined ? "timed" : "reps";
+    node.querySelector(".rep-target").value = interval.reps ?? "";
+    showStepFields(node, interval.reps !== undefined);
     node.querySelector(".rest-minutes").value = Math.floor(interval.restSeconds / 60);
     node.querySelector(".rest-seconds").value = interval.restSeconds % 60;
     node.querySelector(".repeat-count").value = interval.repeat;
@@ -469,9 +513,9 @@ function updateDraftInterval(id, node, event) {
   const interval = draftWorkflow.intervals.find((item) => item.id === id);
   if (!interval) return;
 
-  const workMinutes = readNumber(node.querySelector(".work-minutes"), 0, 99);
+  const workMinutes = readNumber(node.querySelector(".work-minutes"), 0, 5999);
   const workSeconds = readNumber(node.querySelector(".work-seconds"), 0, 59);
-  const restMinutes = readNumber(node.querySelector(".rest-minutes"), 0, 99);
+  const restMinutes = readNumber(node.querySelector(".rest-minutes"), 0, 5999);
   const restSeconds = readNumber(node.querySelector(".rest-seconds"), 0, 59);
   const repeat = readNumber(node.querySelector(".repeat-count"), 1, 99);
 
@@ -479,9 +523,18 @@ function updateDraftInterval(id, node, event) {
     interval.name = event.target.value || "Untitled";
   }
 
+  const usesReps = node.querySelector(".step-mode").value === "reps";
+  if (usesReps) interval.reps = node.querySelector(".rep-target").value;
+  else delete interval.reps;
+  showStepFields(node, usesReps);
   interval.workSeconds = Math.max(1, workMinutes * 60 + workSeconds);
   interval.restSeconds = restMinutes * 60 + restSeconds;
   interval.repeat = repeat;
+}
+
+function showStepFields(node, usesReps) {
+  for (const field of node.querySelectorAll(".timed-field")) field.hidden = usesReps;
+  node.querySelector(".rep-field").hidden = !usesReps;
 }
 
 function removeDraftInterval(id) {
@@ -509,6 +562,7 @@ function rebuildTimeline() {
             round,
             repeat: interval.repeat,
             durationSeconds: interval.workSeconds,
+            reps: interval.reps,
           });
 
           if (interval.restSeconds > 0) {
@@ -541,7 +595,7 @@ function toggleTimer() {
 
 function startTimer() {
   if (!timeline.length) return;
-  if (remainingMs <= 0 || currentStepIndex >= timeline.length) {
+  if (currentStepIndex >= timeline.length) {
     currentStepIndex = 0;
     setStepTime(currentStepIndex);
   }
@@ -551,6 +605,7 @@ function startTimer() {
   setPlayButton(true);
   playStepTone(timeline[currentStepIndex]?.type || "work");
   speakStep(timeline[currentStepIndex]);
+  updateTimerDisplay();
 }
 
 function pauseTimer() {
@@ -558,6 +613,7 @@ function pauseTimer() {
   window.clearInterval(timerId);
   timerId = null;
   setPlayButton(false);
+  cancelSpeech();
 }
 
 function stopTimer() {
@@ -567,6 +623,7 @@ function stopTimer() {
 }
 
 function tick() {
+  if (timeline[currentStepIndex]?.reps !== undefined) return;
   const now = performance.now();
   remainingMs = Math.max(0, remainingMs - (now - lastTick));
   lastTick = now;
@@ -621,6 +678,7 @@ function advanceStep() {
   }
 
   setStepTime(currentStepIndex);
+  lastTick = performance.now();
   playStepTone(timeline[currentStepIndex].type);
   speakStep(timeline[currentStepIndex]);
 }
@@ -737,8 +795,10 @@ function updateTimerDisplay() {
   const step = timeline[currentStepIndex];
   const totalSeconds = Math.ceil(remainingMs / 1000);
 
-  elements.timeReadout.textContent = formatSeconds(totalSeconds);
-  elements.phaseKind.textContent = isComplete ? "Complete" : step ? step.type : "Ready";
+  const usesReps = step?.reps !== undefined;
+  elements.timeReadout.textContent = usesReps ? step.reps : formatSeconds(totalSeconds);
+  elements.timeReadout.classList.toggle("rep-readout", usesReps);
+  elements.phaseKind.textContent = isComplete ? "Complete" : usesReps ? "Reps" : step?.type ?? "Ready";
   elements.phasePosition.textContent = timeline.length
     ? `${Math.min(currentStepIndex + 1, timeline.length)} / ${timeline.length}`
     : "0 / 0";
@@ -747,11 +807,10 @@ function updateTimerDisplay() {
   elements.upcoming.textContent = `Upcoming: ${upcomingExerciseText()}`;
 
   const progress = activeDurationMs ? 1 - remainingMs / activeDurationMs : 0;
-  elements.phaseProgress.style.width = isComplete
-    ? "100%"
-    : `${Math.max(0, Math.min(progress, 1)) * 100}%`;
+  elements.phaseProgress.style.transform = `scaleX(${isComplete ? 1 : Math.max(0, Math.min(progress, 1))})`;
   elements.previousStep.disabled = !timeline.length;
   elements.nextStep.disabled = !timeline.length || isComplete;
+  elements.nextStep.setAttribute("aria-label", usesReps ? "Complete reps and go to next step" : "Next step");
   elements.reset.disabled = !timeline.length;
   elements.playPause.disabled = !timeline.length;
 }
@@ -763,7 +822,7 @@ function stepTitle(step) {
 function nextStepText() {
   const next = timeline[currentStepIndex + 1];
   if (!next) return "-";
-  return `${stepTitle(next)} - ${formatSeconds(next.durationSeconds)}`;
+  return `${stepTitle(next)} · ${next.reps ?? formatSeconds(next.durationSeconds)}`;
 }
 
 function upcomingExerciseText() {
@@ -817,25 +876,30 @@ function formatSeconds(totalSeconds) {
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
-function loadWorkflows() {
+async function loadWorkouts() {
+  elements.retryLoad.hidden = true;
+  elements.storageStatus.textContent = "Loading templates…";
   try {
-    const current = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
-    if (Array.isArray(current) && current.length) return current;
-
-    const legacy = JSON.parse(localStorage.getItem(LEGACY_STORAGE_KEY) || "[]");
-    if (!Array.isArray(legacy)) return [];
-    return legacy.filter((item) => !String(item.id || "").startsWith("preset-") && item.id !== "default-tabata");
+    savedWorkflows = await workoutsRequest();
+    storageReady = true;
+    workflow = savedWorkflows[0] ? cloneWorkflow(savedWorkflows[0]) : null;
+    elements.storageStatus.textContent = "";
   } catch {
-    return [];
+    elements.storageStatus.textContent = "Could not load templates.";
+    elements.retryLoad.hidden = false;
   }
+  renderAll();
 }
 
-function persistWorkflows() {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(savedWorkflows));
-  } catch {
-    elements.upNext.textContent = "Storage unavailable";
-  }
+async function workoutsRequest(body) {
+  const response = await fetch("/api/workouts", body && {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const result = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(result?.error || "Workout storage is unavailable. Try again.");
+  return result;
 }
 
 function csvEscape(value) {

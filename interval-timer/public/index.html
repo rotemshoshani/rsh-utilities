@@ -20,8 +20,8 @@
             <span id="phase-kind">Ready</span>
             <span id="phase-position">0 / 0</span>
           </div>
-          <div class="time-readout" id="time-readout">00:00</div>
-          <div class="phase-name" id="phase-name">No template selected</div>
+          <div class="time-readout" id="time-readout" dir="auto">00:00</div>
+          <div class="phase-name" id="phase-name" dir="auto">No template selected</div>
           <div class="progress-track" aria-hidden="true">
             <span id="phase-progress"></span>
           </div>
@@ -42,16 +42,18 @@
       <section class="template-panel" aria-label="Templates">
         <div class="panel-header">
           <h1>Templates</h1>
-          <button class="primary-button compact" type="button" id="new-workout">New</button>
+          <button class="primary-button compact" type="button" id="new-workout" disabled>New</button>
         </div>
 
         <div class="template-actions">
           <label class="secondary-button compact file-button">
             Import CSV
-            <input id="csv-input" type="file" accept=".csv,text/csv" />
+            <input id="csv-input" type="file" accept=".csv,text/csv" disabled />
           </label>
         </div>
 
+        <p class="empty-state storage-status" id="storage-status" role="status"></p>
+        <button class="secondary-button compact" type="button" id="retry-load" hidden>Retry</button>
         <div class="template-list" id="saved-list"></div>
       </section>
     </main>
@@ -65,7 +67,7 @@
 
         <label class="field">
           <span>Name</span>
-          <input id="workflow-name" type="text" value="New template" maxlength="48" />
+          <input id="workflow-name" type="text" value="New template" maxlength="120" dir="auto" />
         </label>
 
         <div class="section-heading">
@@ -75,6 +77,7 @@
 
         <div class="interval-list" id="interval-list"></div>
 
+        <p class="empty-state storage-status" id="creator-status" role="status"></p>
         <div class="save-row creator-actions">
           <button class="primary-button" type="button" id="save-workflow">Save</button>
           <button class="secondary-button" type="button" id="discard-workflow">Cancel</button>
@@ -87,7 +90,7 @@
         <div class="interval-topline">
           <label class="name-field">
             <span>Step</span>
-            <input class="interval-name" type="text" maxlength="36" />
+            <input class="interval-name" type="text" maxlength="120" dir="auto" />
           </label>
           <div class="interval-actions">
             <button class="icon-button move-up" type="button" aria-label="Move step up">&uarr;</button>
@@ -96,20 +99,32 @@
           </div>
         </div>
 
+        <label class="field mode-field">
+          <span>Step type</span>
+          <select class="step-mode">
+            <option value="timed">Countdown</option>
+            <option value="reps">Reps</option>
+          </select>
+        </label>
+
         <div class="interval-grid">
-          <label class="field compact-field">
+          <label class="field rep-field" hidden>
+            <span>Rep target</span>
+            <input class="rep-target" type="text" placeholder="8–10 per side" maxlength="80" dir="auto" />
+          </label>
+          <label class="field compact-field timed-field">
             <span>Work</span>
-            <input class="work-minutes" type="number" min="0" max="99" inputmode="numeric" />
+            <input class="work-minutes" type="number" min="0" max="5999" inputmode="numeric" />
             <small>min</small>
           </label>
-          <label class="field compact-field">
+          <label class="field compact-field timed-field">
             <span>&nbsp;</span>
             <input class="work-seconds" type="number" min="0" max="59" inputmode="numeric" />
             <small>sec</small>
           </label>
           <label class="field compact-field">
             <span>Rest</span>
-            <input class="rest-minutes" type="number" min="0" max="99" inputmode="numeric" />
+            <input class="rest-minutes" type="number" min="0" max="5999" inputmode="numeric" />
             <small>min</small>
           </label>
           <label class="field compact-field">

@@ -31,7 +31,8 @@ body {
 }
 
 button,
-input {
+input,
+select {
   font: inherit;
 }
 
@@ -132,6 +133,16 @@ button,
   font-variant-numeric: tabular-nums;
 }
 
+.time-readout.rep-readout {
+  font-size: clamp(2.5rem, 8vw, 6rem);
+  line-height: 1.08;
+  overflow-wrap: anywhere;
+}
+
+.time-readout.rep-readout ~ .progress-track {
+  visibility: hidden;
+}
+
 .phase-name {
   color: var(--ink);
   font-size: 3rem;
@@ -150,10 +161,11 @@ button,
 
 .progress-track span {
   display: block;
-  width: 0;
   height: 100%;
   background: var(--accent);
-  transition: width 120ms linear;
+  transform: scaleX(0);
+  transform-origin: left;
+  transition: transform 120ms linear;
 }
 
 .next-lines {
@@ -341,6 +353,7 @@ button:disabled {
 }
 
 .field input,
+.field select,
 .name-field input {
   width: 100%;
   min-height: 44px;
@@ -354,6 +367,7 @@ button:disabled {
 }
 
 .field input:focus,
+.field select:focus,
 .name-field input:focus,
 button:focus-visible,
 .file-button:focus-within {
@@ -377,6 +391,24 @@ button:focus-visible,
   display: grid;
   grid-template-columns: repeat(5, minmax(62px, 1fr));
   gap: var(--space-md);
+}
+
+.mode-field {
+  max-width: 12rem;
+}
+
+.rep-field {
+  grid-column: span 2;
+}
+
+.field[hidden],
+.storage-status:empty {
+  display: none;
+}
+
+.file-button:has(input:disabled) {
+  cursor: default;
+  opacity: 0.5;
 }
 
 .compact-field {
