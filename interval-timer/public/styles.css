@@ -288,6 +288,7 @@ button:disabled {
 
 .workout-card {
   display: grid;
+  align-content: center;
   gap: var(--space-sm);
   width: 100%;
   min-height: 88px;
@@ -296,7 +297,7 @@ button:disabled {
   border-radius: var(--radius);
   color: var(--ink);
   background: var(--bg);
-  text-align: left;
+  text-decoration: none;
 }
 
 .workout-card.is-active {
@@ -370,6 +371,7 @@ button:disabled {
 .field select:focus,
 .name-field input:focus,
 button:focus-visible,
+.workout-card:focus-visible,
 .file-button:focus-within {
   border-color: var(--accent);
   outline: 2px solid color-mix(in oklch, var(--accent), transparent 72%);

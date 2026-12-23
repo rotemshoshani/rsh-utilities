@@ -4,6 +4,10 @@ Open [Interval Timer](https://rsh-interval-timer.vercel.app/) and sign in with a
 
 Choose **Reps** when editing a step to enter a target such as `8–10 per side`. The timer displays the target until you press Next. Any rest countdown runs after you advance.
 
+## Workout links
+
+Every saved workout has its own link, `https://rsh-interval-timer.vercel.app/?workout=<id>`. Selecting a workout puts its link in the address bar. A new, imported, or CLI-written workout gets a link from its ID, and the link survives renames and edits. The bare address opens the first workout.
+
 ## CSV
 
 Each row takes a work duration or a rep target. Work and rest accept seconds, `MM:SS`, or text such as `1m 30s`. The `reps` column is optional for timed workouts.

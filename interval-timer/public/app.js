@@ -131,6 +131,10 @@ function bindEvents() {
     if (!voiceEnabled) cancelSpeech();
   });
 
+  window.addEventListener("popstate", () => {
+    if (storageReady) openLinkedWorkout();
+  });
+
   window.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && !elements.creatorBackdrop.classList.contains("is-hidden")) {
       closeCreator();
@@ -228,25 +232,63 @@ function renderTemplateList() {
 }
 
 function createTemplateButton(item) {
-  const button = document.createElement("button");
-  button.className = "workout-card";
-  button.type = "button";
-  if (workflow?.id === item.id) button.classList.add("is-active");
+  const link = document.createElement("a");
+  link.className = "workout-card";
+  link.href = workoutUrl(item.id);
+  if (workflow?.id === item.id) {
+    link.classList.add("is-active");
+    link.setAttribute("aria-current", "true");
+  }
 
   const stats = getWorkflowStats(item);
-  button.innerHTML = `
+  link.innerHTML = `
     <strong dir="auto">${escapeHtml(item.name)}</strong>
     <span>${stats.totalSeconds ? `${formatSeconds(stats.totalSeconds)} timed · ` : ""}${stats.rounds} rounds · ${item.intervals.length} steps</span>
   `;
-  button.addEventListener("click", () => selectWorkout(item));
-  return button;
+  link.addEventListener("click", (event) => {
+    // Let the browser handle opening the link in a new tab or window.
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    elements.storageStatus.textContent = "";
+    selectWorkout(item);
+  });
+  return link;
 }
 
-function selectWorkout(item) {
+function selectWorkout(item, { replaceUrl = false } = {}) {
+  showWorkout(item);
+  const url = item ? workoutUrl(item.id) : window.location.pathname;
+  if (replaceUrl) window.history.replaceState(null, "", url);
+  else if (linkedWorkoutId() !== item?.id) window.history.pushState(null, "", url);
+}
+
+function showWorkout(item) {
   stopTimer();
   workflow = cloneWorkflow(item);
   currentStepIndex = 0;
+  document.title = item ? `${item.name} · Interval Timer` : "Interval Timer";
   renderAll();
+}
+
+function workoutUrl(id) {
+  return `${window.location.pathname}?${new URLSearchParams({ workout: id })}`;
+}
+
+function linkedWorkoutId() {
+  return new URLSearchParams(window.location.search).get("workout");
+}
+
+function openLinkedWorkout() {
+  const id = linkedWorkoutId();
+  elements.storageStatus.textContent = "";
+  if (!id) {
+    selectWorkout(savedWorkflows[0] ?? null, { replaceUrl: true });
+    return;
+  }
+  const item = savedWorkflows.find((candidate) => candidate.id === id) ?? null;
+  if (item && workflow?.id === id) return;
+  showWorkout(item);
+  if (!item) elements.storageStatus.textContent = "This link's template does not exist. It may have been deleted.";
 }
 
 function openCreator(existingWorkflow = null) {
@@ -324,7 +366,9 @@ async function deleteSavedWorkout(id) {
   try {
     await workoutsRequest({ action: "delete", id });
     savedWorkflows = savedWorkflows.filter((item) => item.id !== id);
-    if (workflow?.id === id) selectWorkout(savedWorkflows[0] ?? null);
+    if (workflow?.id === id) {
+      selectWorkout(savedWorkflows[0] ?? null, { replaceUrl: true });
+    }
   } catch (error) {
     elements.storageStatus.textContent = error.message;
   } finally {
@@ -882,13 +926,13 @@ async function loadWorkouts() {
   try {
     savedWorkflows = await workoutsRequest();
     storageReady = true;
-    workflow = savedWorkflows[0] ? cloneWorkflow(savedWorkflows[0]) : null;
-    elements.storageStatus.textContent = "";
   } catch {
     elements.storageStatus.textContent = "Could not load templates.";
     elements.retryLoad.hidden = false;
+    renderAll();
+    return;
   }
-  renderAll();
+  openLinkedWorkout();
 }
 
 async function workoutsRequest(body) {
